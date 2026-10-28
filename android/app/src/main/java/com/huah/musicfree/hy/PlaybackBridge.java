@@ -45,6 +45,70 @@ public class PlaybackBridge extends Plugin {
     /** 活跃的服务实例：MediaPlaybackService.onCreate 登记 / onDestroy 注销 */
     static volatile MediaPlaybackService activeService;
 
+    /**
+     * 等服务的上限：startService 到 onCreate 要跑完 createPlayer + 快照恢复。
+     * 应用刚启动（冷启动抢 CPU）时实测 200~400ms，1.5s 留足余量；等不到就
+     * 按失败返回，调用方下次调用会再试——不会把桥接永久卡死。
+     */
+    private static final long SERVICE_WAIT_MS = 1500L;
+    /** 等待期间的轮询间隔 */
+    private static final long SERVICE_POLL_MS = 50L;
+
+    /**
+     * 拿活动服务实例执行业务；实例不在就**先拉起再等它就绪**。
+     *
+     * 为什么必须自愈：服务实例由 `onCreate` 登记、`onDestroy` 注销，而它会被
+     * 系统回收（后台内存压力、厂商省电策略 o-kill），Media3 自己也会在暂停
+     * 闲置超时后 `stopSelf()`。旧实现里 `ensureService` 只在 JS 构造原生后端
+     * 那一刻调用一次，之后实例一消失就没有任何代码再拉起它——此后每一次播放
+     * 都直接得到 `service unavailable`，表现就是「每一首歌都无法播放」，
+     * 只有重启进程才恢复。
+     *
+     * 异步进行：桥方法跑在 Capacitor 的插件线程上，同步 sleep 会挡住同一批
+     * JS 调用（播放期间的 setVolume/seekTo 全在这一条线上）。
+     */
+    static void runWithService(
+        Context context,
+        PluginCall call,
+        java.util.function.Consumer<MediaPlaybackService> action
+    ) {
+        MediaPlaybackService svc = activeService;
+        // hasPlayer 也要判：onCreate 里 activeService 是在 createPlayer() **之前**
+        // 登记的，只判非空会在「服务已登记、player 还没造好」的窗口里把调用打空
+        // （svc.play() 见 player == null 直接 return，起播请求就丢了）。
+        if (svc != null && svc.hasPlayer()) {
+            action.accept(svc);
+            return;
+        }
+        try {
+            context.startService(new Intent(context, MediaPlaybackService.class));
+        } catch (Exception e) {
+            android.util.Log.w("PlaybackBridge", "拉起播放服务失败：" + e);
+            call.reject("service unavailable");
+            return;
+        }
+        final android.os.Handler handler =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+        final long deadline = System.currentTimeMillis() + SERVICE_WAIT_MS;
+        handler.post(new Runnable() {
+            @Override
+            public void run() {
+                MediaPlaybackService now = activeService;
+                if (now != null && now.hasPlayer()) {
+                    action.accept(now);
+                    return;
+                }
+                if (System.currentTimeMillis() >= deadline) {
+                    android.util.Log.w("PlaybackBridge",
+                        "播放服务在 " + SERVICE_WAIT_MS + "ms 内未就绪");
+                    call.reject("service unavailable");
+                    return;
+                }
+                handler.postDelayed(this, SERVICE_POLL_MS);
+            }
+        });
+    }
+
     /** 探测插件可用性（老包没有该插件时 JS 回退 WebView <audio>） */
     @PluginMethod
     public void isAvailable(PluginCall call) {
@@ -61,29 +125,32 @@ public class PlaybackBridge extends Plugin {
      */
     @PluginMethod
     public void loadTrack(PluginCall call) {
-        MediaPlaybackService svc = activeService;
-        if (svc == null) {
-            call.reject("service unavailable");
-            return;
-        }
+        // 参数先取出来：自愈是异步的，回调里再读 call 也安全，但先把解析错误挡在门外
         String src = call.getString("src", "");
         String mediaId = call.getString("mediaId", "");
         Double startMs = call.getDouble("startMs");
         boolean autoplay = Boolean.TRUE.equals(call.getBoolean("autoplay", Boolean.FALSE));
         JSObject payload = call.getObject("payload");
-        svc.loadTrack(
-            src,
-            mediaId,
-            startMs == null ? 0L : startMs.longValue(),
-            autoplay,
-            call.getString("title", ""),
-            call.getString("artist", ""),
-            call.getString("album", ""),
-            call.getString("artworkUri", ""),
-            payloadJson(payload),
-            call.getString("quality", "")
-        );
-        call.resolve();
+        String title = call.getString("title", "");
+        String artist = call.getString("artist", "");
+        String album = call.getString("album", "");
+        String artworkUri = call.getString("artworkUri", "");
+        String quality = call.getString("quality", "");
+        runWithService(getContext(), call, svc -> {
+            svc.loadTrack(
+                src,
+                mediaId,
+                startMs == null ? 0L : startMs.longValue(),
+                autoplay,
+                title,
+                artist,
+                album,
+                artworkUri,
+                payloadJson(payload),
+                quality
+            );
+            call.resolve();
+        });
     }
 
     /**
@@ -99,11 +166,6 @@ public class PlaybackBridge extends Plugin {
      */
     @PluginMethod
     public void setQueue(PluginCall call) {
-        MediaPlaybackService svc = activeService;
-        if (svc == null) {
-            call.reject("service unavailable");
-            return;
-        }
         JSArray items = call.getArray("items");
         List<MediaPlaybackService.Planned> queue = new ArrayList<>();
         if (items != null) {
@@ -133,28 +195,24 @@ public class PlaybackBridge extends Plugin {
                 return;
             }
         }
-        svc.setQueue(
-            queue,
-            call.getString("currentMediaId", ""),
-            Boolean.TRUE.equals(call.getBoolean("shuffle", Boolean.FALSE)),
-            call.getString("mode", "off")
-        );
-        call.resolve();
+        String currentMediaId = call.getString("currentMediaId", "");
+        boolean shuffle = Boolean.TRUE.equals(call.getBoolean("shuffle", Boolean.FALSE));
+        String mode = call.getString("mode", "off");
+        runWithService(getContext(), call, svc -> {
+            svc.setQueue(queue, currentMediaId, shuffle, mode);
+            call.resolve();
+        });
     }
 
     /** 播放顺序（shuffle/repeat 归原生）：mode = off | queue（随机）| single */
     @PluginMethod
     public void setPlaybackOrder(PluginCall call) {
-        MediaPlaybackService svc = activeService;
-        if (svc == null) {
-            call.reject("service unavailable");
-            return;
-        }
-        svc.setPlaybackOrder(
-            Boolean.TRUE.equals(call.getBoolean("shuffle", Boolean.FALSE)),
-            call.getString("mode", "off")
-        );
-        call.resolve();
+        boolean shuffle = Boolean.TRUE.equals(call.getBoolean("shuffle", Boolean.FALSE));
+        String mode = call.getString("mode", "off");
+        runWithService(getContext(), call, svc -> {
+            svc.setPlaybackOrder(shuffle, mode);
+            call.resolve();
+        });
     }
 
     /** payload 上限：超过就不收（原生解析用不到这么大快照，防内存膨胀） */
@@ -189,13 +247,12 @@ public class PlaybackBridge extends Plugin {
     /** 补一条已解析音源（JS 侧缓存落盘本地化 / 主动补源）：就地替换条目地址 */
     @PluginMethod
     public void supplySource(PluginCall call) {
-        MediaPlaybackService svc = activeService;
-        if (svc == null) {
-            call.reject("service unavailable");
-            return;
-        }
-        svc.supplySource(call.getString("mediaId", ""), call.getString("src", ""));
-        call.resolve();
+        String mediaId = call.getString("mediaId", "");
+        String src = call.getString("src", "");
+        runWithService(getContext(), call, svc -> {
+            svc.supplySource(mediaId, src);
+            call.resolve();
+        });
     }
 
     /** 就地刷新一条队列条目的展示元数据（本地音乐匹配到封面 / 歌词后调用）：
@@ -203,138 +260,103 @@ public class PlaybackBridge extends Plugin {
      * 见 {@link MediaPlaybackService#updateItemMeta}。 */
     @PluginMethod
     public void updateItemMeta(PluginCall call) {
-        MediaPlaybackService svc = activeService;
-        if (svc == null) {
-            call.reject("service unavailable");
-            return;
-        }
-        svc.updateItemMeta(
-            call.getString("mediaId", ""),
-            call.getString("title", ""),
-            call.getString("artist", ""),
-            call.getString("album", ""),
-            call.getString("artworkUri", ""));
-        call.resolve();
+        String mediaId = call.getString("mediaId", "");
+        String title = call.getString("title", "");
+        String artist = call.getString("artist", "");
+        String album = call.getString("album", "");
+        String artworkUri = call.getString("artworkUri", "");
+        runWithService(getContext(), call, svc -> {
+            svc.updateItemMeta(mediaId, title, artist, album, artworkUri);
+            call.resolve();
+        });
     }
 
     /** 撤一条队列条目（JS 解析失败/冷却跳过） */
     @PluginMethod
     public void dropPlanned(PluginCall call) {
-        MediaPlaybackService svc = activeService;
-        if (svc == null) {
-            call.reject("service unavailable");
-            return;
-        }
-        svc.dropPlanned(call.getString("mediaId", ""));
-        call.resolve();
+        String mediaId = call.getString("mediaId", "");
+        runWithService(getContext(), call, svc -> {
+            svc.dropPlanned(mediaId);
+            call.resolve();
+        });
     }
 
     @PluginMethod
     public void play(PluginCall call) {
-        MediaPlaybackService svc = activeService;
-        if (svc == null) {
-            call.reject("service unavailable");
-            return;
-        }
-        svc.play();
-        call.resolve();
+        runWithService(getContext(), call, svc -> {
+            svc.play();
+            call.resolve();
+        });
     }
 
     @PluginMethod
     public void pause(PluginCall call) {
-        MediaPlaybackService svc = activeService;
-        if (svc == null) {
-            call.reject("service unavailable");
-            return;
-        }
-        svc.pause();
-        call.resolve();
+        runWithService(getContext(), call, svc -> {
+            svc.pause();
+            call.resolve();
+        });
     }
 
     /** 暂停并清空播放列表（对应 audio.removeAttribute("src") + load()） */
     @PluginMethod
     public void stop(PluginCall call) {
-        MediaPlaybackService svc = activeService;
-        if (svc == null) {
-            call.reject("service unavailable");
-            return;
-        }
-        svc.stop();
-        call.resolve();
+        runWithService(getContext(), call, svc -> {
+            svc.stop();
+            call.resolve();
+        });
     }
 
     @PluginMethod
     public void seekTo(PluginCall call) {
-        MediaPlaybackService svc = activeService;
-        if (svc == null) {
-            call.reject("service unavailable");
-            return;
-        }
         Double ms = call.getDouble("positionMs");
-        svc.seekTo(ms == null ? 0L : ms.longValue());
-        call.resolve();
+        runWithService(getContext(), call, svc -> {
+            svc.seekTo(ms == null ? 0L : ms.longValue());
+            call.resolve();
+        });
     }
 
     /** 原生队列直切（通知栏同款通路）：返回切到的 mediaId，没有目标返回空串。
      *  ExoPlayer 只许主线程访问：切主线程执行后回填结果。 */
     @PluginMethod
     public void skip(PluginCall call) {
-        MediaPlaybackService svc = activeService;
-        if (svc == null) {
-            call.reject("service unavailable");
-            return;
-        }
         String direction = call.getString("direction", "next");
         final boolean forward = !"previous".equals(direction);
-        final PluginCall pending = call;
-        svc.runOnMain(() -> {
+        runWithService(getContext(), call, svc -> svc.runOnMain(() -> {
             String mediaId = svc.skip(forward ? 1 : -1);
             JSObject ret = new JSObject();
             ret.put("mediaId", mediaId == null ? "" : mediaId);
-            pending.resolve(ret);
-        });
+            call.resolve(ret);
+        }));
     }
 
     /** 跳到队列里的指定条目（JS 手动点播窗口内已有的歌）：命中返回 mediaId，未命中空串 */
     @PluginMethod
     public void jumpToItem(PluginCall call) {
-        MediaPlaybackService svc = activeService;
-        if (svc == null) {
-            call.reject("service unavailable");
-            return;
-        }
         String mediaId = call.getString("mediaId", "");
-        final PluginCall pending = call;
-        svc.runOnMain(() -> {
+        runWithService(getContext(), call, svc -> svc.runOnMain(() -> {
             String jumped = svc.jumpToMediaItem(mediaId);
             JSObject ret = new JSObject();
             ret.put("mediaId", jumped == null ? "" : jumped);
-            pending.resolve(ret);
-        });
+            call.resolve(ret);
+        }));
     }
 
     @PluginMethod
     public void setRate(PluginCall call) {
-        MediaPlaybackService svc = activeService;
-        if (svc == null) {
-            call.reject("service unavailable");
-            return;
-        }
         Double rate = call.getDouble("rate", 1d);
-        svc.setRate(rate == null ? 1f : rate.floatValue());
-        call.resolve();
+        runWithService(getContext(), call, svc -> {
+            svc.setRate(rate == null ? 1f : rate.floatValue());
+            call.resolve();
+        });
     }
 
     @PluginMethod
     public void setVolume(PluginCall call) {
-        MediaPlaybackService svc = activeService;
-        if (svc == null) {
-            call.reject("service unavailable");
-            return;
-        }
         Double volume = call.getDouble("volume", 1d);
-        svc.setVolume(volume == null ? 1f : volume.floatValue());
-        call.resolve();
+        runWithService(getContext(), call, svc -> {
+            svc.setVolume(volume == null ? 1f : volume.floatValue());
+            call.resolve();
+        });
     }
 
     /**
@@ -367,15 +389,13 @@ public class PlaybackBridge extends Plugin {
 
     @PluginMethod
     public void setAudioFocusMode(PluginCall call) {
-        MediaPlaybackService svc = activeService;
-        if (svc == null) {
-            call.reject("service unavailable");
-            return;
-        }
         Boolean focus = call.getBoolean("focusEnabled");
         // 缺省 false：与服务的默认一致（不入仲裁，抖音抢焦点不影响播放）
-        svc.setAudioFocusMode(focus != null && focus);
-        call.resolve();
+        boolean focusOn = focus != null && focus;
+        runWithService(getContext(), call, svc -> {
+            svc.setAudioFocusMode(focusOn);
+            call.resolve();
+        });
     }
 
     /**
@@ -390,16 +410,13 @@ public class PlaybackBridge extends Plugin {
      */
     @PluginMethod
     public void setSleepTimer(PluginCall call) {
-        MediaPlaybackService svc = activeService;
-        if (svc == null) {
-            call.reject("service unavailable");
-            return;
-        }
         long deadline = parseLongField(call, "deadline");
         boolean closeAfterTrack =
             Boolean.TRUE.equals(call.getBoolean("closeAfterTrack", Boolean.FALSE));
-        svc.setSleepTimer(deadline, closeAfterTrack);
-        call.resolve();
+        runWithService(getContext(), call, svc -> {
+            svc.setSleepTimer(deadline, closeAfterTrack);
+            call.resolve();
+        });
     }
 
     /** 读一个可能是整数/长整数/字符串的数值字段；缺失或非法返回 0 */
@@ -425,14 +442,12 @@ public class PlaybackBridge extends Plugin {
      */
     @PluginMethod
     public void setAudioOffloadMode(PluginCall call) {
-        MediaPlaybackService svc = activeService;
-        if (svc == null) {
-            call.reject("service unavailable");
-            return;
-        }
         Boolean enabled = call.getBoolean("enabled");
-        svc.setAudioOffloadEnabled(enabled == null || enabled);
-        call.resolve();
+        boolean on = enabled == null || enabled;
+        runWithService(getContext(), call, svc -> {
+            svc.setAudioOffloadEnabled(on);
+            call.resolve();
+        });
     }
 
     /** 播放器真实状态快照（回前台对账用）。ExoPlayer 只许主线程访问：统一切主线程再读。 */
@@ -440,6 +455,10 @@ public class PlaybackBridge extends Plugin {
     public void getState(PluginCall call) {
         MediaPlaybackService svc = activeService;
         if (svc == null) {
+            // 这里**只查询、不唤醒**：调用方（冷启动对账 / 回前台对账）拿到
+            // available=false 会自己退避重试；而真要播歌时，play/loadTrack/setQueue
+            // 都会经 runWithService 把服务拉起来。反过来在这里 startService，
+            // 每次打开应用都会白起一个空服务。
             JSObject unavailable = new JSObject();
             unavailable.put("available", false);
             call.resolve(unavailable);
@@ -510,6 +529,9 @@ public class PlaybackBridge extends Plugin {
      * 稍后才 loadTrack 开播」的节奏会超时，被系统判定 ANR 直接杀进程（表现为
      * 「播放一段时间后 app 异常退出」）。Media3 语义下服务在真正开播时
      * 才需要前台身份，届时框架会自动晋升，不需要这里抢跑。
+     *
+     * 这只是**预热**：服务会被系统回收，所以真正保证「拿到实例再干活」的是
+     * runWithService——每个播放相关方法都先经过它。
      */
     @PluginMethod
     public void ensureService(PluginCall call) {

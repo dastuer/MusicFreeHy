@@ -182,7 +182,7 @@ export class NativeAudioElement {
         // 装载元数据随行：通知栏/锁屏直接显示（不再走 metadata 上报通道）。
         // payload/quality 是当前曲的自救依据：直链过期时原生拿它重跑
         // getMediaSource（这条的自救依据，与队列条目同规则）。
-        callNativeMethod(PLUGIN, "loadTrack", {
+        this.sendLoadTrack({
             src: this._src,
             mediaId: this._mediaId,
             startMs,
@@ -193,7 +193,34 @@ export class NativeAudioElement {
             artworkUri: this._meta?.artworkUri ?? "",
             payload: this._payload ?? undefined,
             quality: this._quality ?? "",
-        }).catch((e: any) => {
+        });
+    }
+
+    /**
+     * 下发 loadTrack，失败时重试一次。
+     *
+     * 原生侧已经会「服务不在就拉起来再等」，但服务进程被系统回收后重建是个
+     * 竞争窗口：拉起请求和这次装载可能撞在一起（拉起期间的调用会被原生按
+     * 超时拒绝）。这层重试兜住它——否则一次装载失败就被判成「音源不可播」
+     * （error code 4），进而整首跳过，用户看到的就是「每一首歌都无法播放」。
+     * 重试也失败才置 error、走真正的失败链。
+     */
+    private sendLoadTrack(params: Record<string, any>, attempt = 0) {
+        callNativeMethod(PLUGIN, "loadTrack", params).catch((e: any) => {
+            const src = this._src;
+            if (attempt < 1 && src && src === params.src) {
+                console.warn(
+                    `[nativeAudio] loadTrack 失败（${e?.message ?? e}），重试一次`,
+                );
+                setTimeout(() => {
+                    // 期间用户已换歌：这份装载作废，别把旧曲塞回播放器
+                    if (this._src !== src) {
+                        return;
+                    }
+                    this.sendLoadTrack({ ...params, src: this._src }, attempt + 1);
+                }, 250);
+                return;
+            }
             this._error = new NativeMediaError(4, String(e?.message ?? e));
             this.fire("error");
         });

@@ -137,6 +137,12 @@ function describePlayError(e: any) {
     if (e?.name === "AbortError") {
         return "播放被新的请求中断";
     }
+    // 原生播放服务没能就绪（桥接层拉起后仍在超时窗口内起不来）。
+    // 正常情况下 runWithService 会自愈，走到这里说明系统拒绝了服务启动
+    // （极端省电策略 / 系统资源枯竭），直接透出英文原文用户看不懂也没法行动。
+    if (/service unavailable/i.test(String(e?.message ?? ""))) {
+        return "系统暂停了播放服务，请重试（仍失败请重新打开应用）";
+    }
     return e?.message ?? String(e ?? "未知原因");
 }
 
