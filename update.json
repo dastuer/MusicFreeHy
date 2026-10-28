@@ -1,7 +1,7 @@
 {
-  "versionCode": 21,
-  "versionName": "1.0.20",
-  "changelog": "- 修复 debug 版使用旧数据时每首歌都提示「service unavailable」无法播放：原生播放服务被系统回收后无人拉起，现在每次播放前自动补齐服务\n- 服务重建窗口内的首曲装载失败会自动重试一次，不再误判为音源失效并跳歌\n- 该文案改为「系统暂停了播放服务，请重试」的中文提示",
-  "apkUrl": "https://gitee.com/huaihui/MusicFreeHy/releases/download/v1.0.20/MusicFreeHy-1.0.20.apk",
+  "versionCode": 22,
+  "versionName": "1.0.21",
+  "changelog": "- 修复 debug 版使用旧数据时每首歌都提示「service unavailable」无法播放：原生播放服务被系统回收后无人拉起，现在每次播放前自动补齐服务\n- 修复播放键卡在暂停态点不动：服务消失后界面仍以为在播放，现在会自动纠正并恢复播放\n- 服务重建窗口内的首曲装载失败会自动重试，不再误判为音源失效并跳歌",
+  "apkUrl": "https://gitee.com/huaihui/MusicFreeHy/releases/download/v1.0.21/MusicFreeHy-1.0.21.apk",
   "publishedAt": "2026-10-28"
 }
