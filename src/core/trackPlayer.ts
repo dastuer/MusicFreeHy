@@ -2766,6 +2766,12 @@ class TrackPlayer extends EventEmitter {
             }
             return;
         }
+        // 原生服务可能已被系统回收：本地还记着"在播"（暂停键），此时点按钮会走
+        // pause 分支，而服务不在——什么都不发生，界面就此卡死。先对一次账：
+        // refreshState 在服务缺失时会把本地状态翻成已停（见 nativeAudio）。
+        if (this.audio instanceof NativeAudioElement) {
+            await this.audio.refreshState();
+        }
         if (this.audio && !this.audio.src) {
             await this.play(this._currentMusic, true);
             return;

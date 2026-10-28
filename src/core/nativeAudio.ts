@@ -582,6 +582,19 @@ export class NativeAudioElement {
         try {
             const res = await callNativeMethod(PLUGIN, "getState");
             if (!res?.available) {
+                // 服务没了（被系统回收 / 闲置 stopSelf）：播放器已不存在，本地
+                // 快照的 paused=false 只是过去的记忆。不纠正的话 UI 会一直显示
+                // 暂停键（以为在播），用户点它走的是 pause 分支——服务不在，
+                // 什么都不会发生，界面就此卡死。这里翻成"已停"，让播放键回到
+                // 可播放态；下次点播放由桥接层拉起服务并重新装载。
+                this.lastReport.paused = true;
+                this.lastReport.positionMs = 0;
+                this.lastReport.bufferedMs = 0;
+                this._pausedOptimistic = null;
+                this._ended = false;
+                this._hasSource = false;
+                this._src = "";
+                this.fire("pause");
                 return;
             }
             this.lastReport.positionMs = Number(res.positionMs) || 0;
