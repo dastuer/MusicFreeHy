@@ -2,6 +2,7 @@ import { useCallback, useMemo, useState } from "react";
 import { removeDownloadRecords, type IRemoveDownloadResult } from "@/core/musicDownload";
 import { addMusicToSheetMany, LIKES_SHEET_ID } from "@/core/musicSheet";
 import { openAddToSheet, showToast } from "@/core/uiAtoms";
+import { useBackLayer } from "@/core/systemBack";
 
 /** 批量删除结果的播报文案 */
 function describeRemoveResult(res: IRemoveDownloadResult): string {
@@ -30,7 +31,7 @@ function describeRemoveResult(res: IRemoveDownloadResult): string {
  */
 /**
  * @param musicList 完整列表：校验选中项仍在列表内
- * @param scopeList 「全选」的范围，默认全列表；列表页局部搜索时传过滤结果
+ * @param scopeList 当前可见列表（局部搜索时传过滤结果）：全选与批量操作仅对可见范围生效
  */
 export function useDownloadsMultiSelect(
     musicList: IMusic.IMusicItem[],
@@ -39,13 +40,22 @@ export function useDownloadsMultiSelect(
     const [selectMode, setSelectMode] = useState(false);
     const [pickedItems, setPickedItems] = useState<IMusic.IMusicItem[]>([]);
 
-    /** 实际生效的选中：过滤掉已不在当前列表里的歌（如刚被删除） */
+    const visibleKeys = useMemo(() => {
+        const fullKeys = new Set(musicList.map((m) => `${m.platform}-${m.id}`));
+        const scopeKeys = new Set<string>();
+        for (const m of scopeList) {
+            const k = `${m.platform}-${m.id}`;
+            if (fullKeys.has(k)) {
+                scopeKeys.add(k);
+            }
+        }
+        return scopeKeys;
+    }, [musicList, scopeList]);
+
+    /** 实际生效的选中：过滤掉已不在列表内或当前搜索过滤隐藏的歌曲 */
     const selected = useMemo(
-        () =>
-            pickedItems.filter((it) =>
-                musicList.some((m) => m.platform === it.platform && m.id === it.id),
-            ),
-        [pickedItems, musicList],
+        () => pickedItems.filter((it) => visibleKeys.has(`${it.platform}-${it.id}`)),
+        [pickedItems, visibleKeys],
     );
 
     const selectedKeys = useMemo(
@@ -62,6 +72,9 @@ export function useDownloadsMultiSelect(
         setSelectMode(false);
         setPickedItems([]);
     }, []);
+
+    // 系统返回优先退出多选模式，不直接离开页面
+    useBackLayer(selectMode, "downloads-multi-select", exitSelect);
 
     const toggleSelect = useCallback((item: IMusic.IMusicItem) => {
         setPickedItems((prev) => {

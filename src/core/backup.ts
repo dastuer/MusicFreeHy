@@ -17,6 +17,7 @@ import {
     notifyGlobalSourceChanged,
 } from "./mediaSource";
 import { TrackPlayerSingleton } from "./trackPlayer";
+import { reloadAudioEffectFromStorage } from "./audioEffect";
 import { uploadBackupToWebdav, downloadBackupFromWebdav } from "./dav";
 import { netFetchText } from "./net";
 import {
@@ -141,6 +142,7 @@ const PREF_KEYS = [
     "searchHistory",
     "playProgress",
     "rememberProgress",
+    "audioEffect",
 ];
 
 // 音源设置备份 defaultPluginHash 与手动选择的全局音源 globalSourceHash
@@ -214,6 +216,8 @@ function refreshAfterRestore(prefs?: Record<string, string> | null) {
                 TrackPlayerSingleton.setVolume(volume);
             }
         }
+        reloadAudioEffectFromStorage();
+        TrackPlayerSingleton.reloadFromStorage();
     } catch {
         // 立即生效失败不影响已写入的偏好
     }

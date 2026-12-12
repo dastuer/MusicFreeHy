@@ -1,16 +1,14 @@
 import { useEffect, useState } from "react";
-import { goBack } from "@/core/router";
+import { goBack, navigate } from "@/core/router";
 import { tryPluginMethod } from "@/core/pluginUtils";
 import { pickSourcePlugins, useGlobalSource } from "@/core/mediaSource";
 import { getPlugins } from "@/core/ipc";
-import { navigate } from "@/core/router";
 import Cover from "@/components/base/Cover";
-import Spinner from "@/components/base/Spinner";
+import { SheetHScrollSkeleton } from "@/components/base/MusicListSkeleton";
 import { IconBack, IconHeadphone } from "@/components/base/Icons";
 import { formatPlayCount } from "@/core/utils";
 
 /** 排行榜独立入口页（发现页快捷入口跳转） */
-
 export default function TopListPage() {
     const [plugins, setPlugins] = useState<any[] | null>(null);
     const sourceHash = useGlobalSource();
@@ -19,6 +17,7 @@ export default function TopListPage() {
     );
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState<string | null>(null);
+    const [reloadTick, setReloadTick] = useState(0);
 
     useEffect(() => {
         getPlugins().then(setPlugins);
@@ -61,34 +60,34 @@ export default function TopListPage() {
         return () => {
             cancelled = true;
         };
-    }, [plugins, sourceHash]);
+    }, [plugins, sourceHash, reloadTick]);
 
     return (
         <div className="page">
             <div className="sub-header">
-                <button className="icon-btn" onClick={() => goBack()}>
+                <button className="icon-btn" aria-label="返回" onClick={() => goBack()}>
                     <IconBack size={22} />
                 </button>
                 <span className="sub-header-title">排行榜</span>
             </div>
             {error ? (
-                <div className="error-tip">{error}</div>
-            ) : loading ? (
-                <div className="loading-tip loading-spin" style={{ paddingTop: 60 }}>
-                    <Spinner size={20} />
-                    加载中…
+                <div className="error-tip">
+                    <span>{error}</span>
+                    <button className="pill" onClick={() => setReloadTick((t) => t + 1)}>
+                        重新加载
+                    </button>
                 </div>
+            ) : loading ? (
+                <>
+                    <div className="section-title sub">精选榜单</div>
+                    <SheetHScrollSkeleton count={4} />
+                    <div className="section-title sub">更多榜单</div>
+                    <SheetHScrollSkeleton count={4} />
+                </>
             ) : (
                 groups.map((g, gi) => (
                     <div key={gi}>
-                        {g.title && (
-                            <div
-                                className="section-title"
-                                style={{ padding: "14px 16px 6px", fontSize: 15 }}
-                            >
-                                {g.title}
-                            </div>
-                        )}
+                        {g.title && <div className="section-title sub">{g.title}</div>}
                         <div className="hscroll">
                             {g.data.map((it) => (
                                 <div
@@ -97,10 +96,12 @@ export default function TopListPage() {
                                     onClick={() => navigate("topListDetail", { topListItem: it })}
                                 >
                                     <Cover src={it.artwork} radius={12} className="sheet-grid-cover">
-                                        <span className="card-playcount">
-                                            <IconHeadphone size={11} />
-                                            {formatPlayCount(it.playCount)}
-                                        </span>
+                                        {it.playCount ? (
+                                            <span className="card-playcount">
+                                                <IconHeadphone size={11} />
+                                                {formatPlayCount(it.playCount)}
+                                            </span>
+                                        ) : null}
                                     </Cover>
                                     <div className="card-title">{it.title}</div>
                                 </div>

@@ -517,6 +517,8 @@ class TrackPlayer extends EventEmitter {
     private lastPushSignature = "";
     /** 计划推送流程启动中（防 transition / visibilitychange / 队列变动重入） */
     private planPushing = false;
+    /** 在途推送期间又有新队列变动（如连续拖拽排序）：当前推送结束后补推一次 */
+    private planPushDirty = false;
     /** 计划会话序号：换歌 / 队列变动时作废在途推送 */
     private planSeq = 0;
     /** 缓存预热在途标记（避免重入） */
@@ -527,6 +529,10 @@ class TrackPlayer extends EventEmitter {
     private loadingSince = 0;
     /** 切后台兜底镜像的延后定时器（避开新应用冷启动窗口，见 visibilitychange 监听） */
     private hiddenMirrorTimer: ReturnType<typeof setTimeout> | null = null;
+    /** WebView/iOS 定时关闭「播完当前歌曲再关闭」标志 */
+    private pauseAfterTrackEnd = false;
+    /** 已进入失败处理链的 playId，防止 onAudioError 与 play().catch() 重复触发 */
+    private handledFailurePlayId = "";
 
     setup() {
         if (this.audio) {
@@ -567,6 +573,7 @@ class TrackPlayer extends EventEmitter {
             if (wasPlaying && this._currentMusic) {
                 if (backend instanceof NativeAudioElement) {
                     backend.mediaId = playListKey(this._currentMusic);
+                    backend.prepareStartPosition(resumePosition);
                 }
                 backend.src = resumeSrc;
                 this.applyStartPosition(backend, resumePosition);
@@ -619,12 +626,12 @@ class TrackPlayer extends EventEmitter {
         this.syncLoopFlag();
 
         // 缓存落盘 → 逐曲升级：把计划里的远端直链换成刚落盘的本地文件
-        // （supplySource 就地替换 shadow/窗内条目，不再整窗重镜像；
-        //  冻结期间直链过期也能靠已本地化的条目续播）
+        // （audioCache 的键带 `@quality` 后缀，需剥离后缀再按 mediaId 匹配 planSources）
         setCacheStoredListener((key) => {
-            const rec = this.planSources.get(key);
+            const mediaId = key.replace(/@[^@]*$/, "");
+            const rec = this.planSources.get(mediaId);
             if (rec?.playSrc && this.audio instanceof NativeAudioElement) {
-                void this.upgradePlanToLocal(key);
+                void this.upgradePlanToLocal(mediaId);
             }
         });
     }
@@ -944,6 +951,44 @@ class TrackPlayer extends EventEmitter {
         }
     }
 
+    /** 备份恢复后从 localStorage 同步播放列表/模式/音质（正在播的音频不被强行打断） */
+    reloadFromStorage() {
+        try {
+            const q = getQuality();
+            setAtom(qualityAtom, q);
+
+            const savedRepeat = localStorage.getItem("repeatMode");
+            if (
+                savedRepeat === "off" ||
+                savedRepeat === "queue" ||
+                savedRepeat === "single"
+            ) {
+                this._repeatMode = savedRepeat;
+                setAtom(repeatModeAtom, savedRepeat);
+                this.syncLoopFlag();
+            }
+
+            const isActivelyPlaying = !!this.audio?.src && !this.audio.paused;
+            if (!isActivelyPlaying) {
+                this.restoreSession();
+                this.syncLoopFlag();
+                this.maybePushPlan();
+            } else {
+                const rawList = localStorage.getItem("playList");
+                if (rawList) {
+                    const parsed = JSON.parse(rawList);
+                    if (Array.isArray(parsed)) {
+                        this._playList = toQueueableList(parsed);
+                        setAtom(playListAtom, this._playList);
+                        this.maybePushPlan();
+                    }
+                }
+            }
+        } catch (e) {
+            console.warn("[trackPlayer] 恢复备份后同步播放器状态失败", e);
+        }
+    }
+
     /** 当前歌曲 + 听到哪儿（切后台 / 关页面前落盘用） */
     private collectProgress(): IPlayProgressRecord | null {
         const music = this._currentMusic;
@@ -1043,8 +1088,10 @@ class TrackPlayer extends EventEmitter {
                 return;
             }
             if (this.stallNudges >= 3) {
-                // 微调救不回来（多半是流已经死了）：原地重连重新取流，别一直哑着
-                this.tryReconnectStream();
+                // 微调救不回来（多半是流已经死了）：先尝试原地重连；重连次数耗尽则走失败链
+                if (!this.tryReconnectStream() && this._currentMusic) {
+                    void this.handlePlayFailure(this._currentMusic, "音频流长时间停滞");
+                }
                 return;
             }
             this.stallNudges += 1;
@@ -1215,13 +1262,18 @@ class TrackPlayer extends EventEmitter {
                 console.warn(
                     `[trackPlayer] 音频流中断，原地重连第 ${this.reconnectCount} 次（${position.toFixed(1)}s 处）`,
                 );
+                if (audio instanceof NativeAudioElement) {
+                    audio.prepareStartPosition(position);
+                }
                 audio.src = src;
                 audio.load();
                 this.applyStartPosition(audio, position);
                 await audio.play();
+                this.reconnecting = false;
                 console.warn("[trackPlayer] 断流重连成功");
             } catch {
-                // 重连失败且期间没有新的播放请求：交回原失败链（降级 / 跳歌）兜底
+                // 先清 reconnecting 再走失败链，避免降级/下一首里的 maybePushPlan 被挡掉
+                this.reconnecting = false;
                 if (this.pendingPlayId === playId && this.audio === audio) {
                     await this.handlePlayFailure(music, "音频流网络中断（重连失败）");
                 }
@@ -1235,7 +1287,7 @@ class TrackPlayer extends EventEmitter {
     private onAudioError = async () => {
         const err = this.audio?.error;
         console.warn(`[trackPlayer] media error code=${err?.code} message=${err?.message}`);
-        if (!this._currentMusic || !this.audio?.src) {
+        if (!this._currentMusic || !this.audio?.src || this.reconnecting) {
             return;
         }
         // 原生后端已带队列自愈（onPlayerError 跳坏条目继续播）：JS 侧的失败链
@@ -1292,9 +1344,12 @@ class TrackPlayer extends EventEmitter {
         }
     }
 
-    /** 把播放位置摆到目标处（HAVE_NOTHING 时赋值会成为「默认起播位置」） */
+    /** 把播放位置摆到目标处（HAVE_NOTHING 时赋值会成为「默认起播位置」；原生后端已在赋 src 前通过 prepareStartPosition 随 loadTrack 下发） */
     private applyStartPosition(audio: AudioBackend, position: number) {
         if (!(position > 0) || !Number.isFinite(position)) {
+            return;
+        }
+        if (audio instanceof NativeAudioElement) {
             return;
         }
         this.clearPendingSeek();
@@ -1357,6 +1412,15 @@ class TrackPlayer extends EventEmitter {
         rawReason: string,
         options?: { allowQualityRetry?: boolean },
     ) {
+        // 防重入去重：同一个 playId 下原生 error 事件与 play().catch() 可能相继抵达，只处理一次
+        const currentPlayId = this.pendingPlayId;
+        if (currentPlayId && currentPlayId === this.handledFailurePlayId) {
+            return;
+        }
+        if (currentPlayId) {
+            this.handledFailurePlayId = currentPlayId;
+        }
+
         const reason = rawReason || "未知原因";
         this.isLoading = false;
         const retryPosition = this.audio?.currentTime || 0;
@@ -1400,6 +1464,7 @@ class TrackPlayer extends EventEmitter {
         this.emit(TrackPlayerEvents.PlayFailed, { musicItem, reason, willSkip } as IPlayFailurePayload);
 
         if (!willSkip) {
+            this.pendingPlayId = "";
             setAtom(musicStateAtom, this._currentMusic ? "paused" : "stopped");
             return;
         }
@@ -1412,8 +1477,24 @@ class TrackPlayer extends EventEmitter {
         }
     }
 
+    /** WebView / iOS 定时关闭「播完当前歌曲再关闭」钩子 */
+    setPauseAfterCurrentTrack(enabled: boolean) {
+        this.pauseAfterTrackEnd = enabled;
+        this.syncLoopFlag();
+    }
+
     private onEnded = async () => {
         if (!this._currentMusic) {
+            return;
+        }
+        // WebView / iOS 定时关闭到点且开启「播完当前歌曲再关闭」：停在本曲末尾，不续播/不循环
+        if (this.pauseAfterTrackEnd && !(this.audio instanceof NativeAudioElement)) {
+            this.pauseAfterTrackEnd = false;
+            this.syncLoopFlag();
+            this.abortNextTrackPreload();
+            setAtom(musicStateAtom, "paused");
+            this.syncMediaSessionState();
+            this.emit(TrackPlayerEvents.PlayEnd);
             return;
         }
         // 原生后端 + 队列里还有歌：ended 只是「这首放完了」，下一首的装载与
@@ -1743,20 +1824,28 @@ class TrackPlayer extends EventEmitter {
             console.warn("[trackPlayer] 队列推送失败", e?.message ?? e);
         } finally {
             this.planPushing = false;
+            if (this.planPushDirty) {
+                this.planPushDirty = false;
+                this.maybePushPlan();
+            }
         }
     }
 
-    /** 队列推送触发守卫：原生后端、有装载中的曲、没有在途推送 */
+    /** 队列推送触发守卫：原生后端、有活动曲目、没有在途推送 */
     private maybePushPlan() {
         const audio = this.audio;
         if (
             !audio ||
             !(audio instanceof NativeAudioElement) ||
-            !audio.src ||
+            !audio.hasActiveTrack ||
             this.isLoading ||
-            this.reconnecting ||
-            this.planPushing
+            this.reconnecting
         ) {
+            return;
+        }
+        if (this.planPushing) {
+            // 连续拖拽排序 / 增删队列时不要丢掉最后一次状态
+            this.planPushDirty = true;
             return;
         }
         void this.pushQueue();
@@ -1795,18 +1884,33 @@ class TrackPlayer extends EventEmitter {
         }
         this.planSupplying = true;
         try {
-            // 只预热当前曲之后的若干首（PLAN_SUPPLY_AHEAD）：把带宽留给正在播的
-            for (let round = 0; round < PLAN_SUPPLY_AHEAD; round++) {
+            // 从当前曲之后按队列顺序构造待预热候选（绕回队首），只检查前 PLAN_SUPPLY_AHEAD 首无源条目，
+            // 避免旧实现反复命中下标 0 死循环而漏掉后续曲目
+            const entries = this.planEntries;
+            if (!entries.length) {
+                return;
+            }
+            const curKey = this._currentMusic ? playListKey(this._currentMusic) : "";
+            const curIdx = curKey ? entries.indexOf(curKey) : -1;
+            const ordered: string[] = [];
+            for (let offset = 1; offset <= entries.length; offset += 1) {
+                const idx = curIdx >= 0 ? (curIdx + offset) % entries.length : offset - 1;
+                const id = entries[idx];
+                if (id && id !== curKey && !this.planSources.get(id)?.playSrc) {
+                    ordered.push(id);
+                    if (ordered.length >= PLAN_SUPPLY_AHEAD) {
+                        break;
+                    }
+                }
+            }
+            for (const key of ordered) {
                 if (this.audio !== audio) {
                     return;
                 }
-                const key = this.planEntries.find(
-                    (id) => !this.planSources.get(id)?.playSrc,
-                );
-                if (!key) {
-                    return;
+                const rec = this.planSources.get(key);
+                if (!rec || rec.playSrc) {
+                    continue;
                 }
-                const rec = this.planSources.get(key)!;
                 try {
                     // 已在本机（下载/缓存）：直接把本地地址写回原生，省一次解析
                     const cached = await lookupCachedSrc(
@@ -2243,17 +2347,20 @@ class TrackPlayer extends EventEmitter {
     }
 
     private declarePendingNext(musicItems: IMusic.IMusicItem[]) {
+        const fresh: string[] = [];
         for (const musicItem of musicItems) {
             const key = playListKey(musicItem);
-            if (
-                !isQueueable(musicItem) ||
-                this.isCurrentMusic(musicItem) ||
-                this._pendingNext.includes(key)
-            ) {
+            if (!isQueueable(musicItem) || this.isCurrentMusic(musicItem) || fresh.includes(key)) {
                 continue;
             }
-            this._pendingNext.push(key);
+            fresh.push(key);
         }
+        if (!fresh.length) {
+            return;
+        }
+        // 新登记的「下一首播放」与 _playList 插入顺序一致（最新插在最前）
+        const freshSet = new Set(fresh);
+        this._pendingNext = [...fresh, ...this._pendingNext.filter((k) => !freshSet.has(k))];
     }
 
     private consumePendingNext(musicItem: IMusic.IMusicItem) {
@@ -2314,7 +2421,14 @@ class TrackPlayer extends EventEmitter {
         if (from === to || from < 0 || from >= len || to < 0 || to >= len) {
             return;
         }
-        this.abortNextTrackPreload();
+        // 只作废 WebView 下一首预加载与推送签名，保留已解析的 planSources（免重解析）
+        this.nextPreloadSeq += 1;
+        const preload = this.nextPreload;
+        this.nextPreload = null;
+        this.lastPushSignature = "";
+        if (preload?.probe) {
+            this.destroyAudioElement(preload.probe);
+        }
         const list = [...this._playList];
         const [moved] = list.splice(from, 1);
         list.splice(to, 0, moved);
@@ -2331,15 +2445,23 @@ class TrackPlayer extends EventEmitter {
         setAtom(playListAtom, []);
         this._pendingNext = [];
         this.persistPlayList();
+        if (this.audio instanceof NativeAudioElement) {
+            this.planEntries = [];
+            this.lastPushSignature = "";
+            void this.audio.setQueue([], "", false, this._repeatMode).catch(() => {});
+        }
     }
 
     /** 清空队列并且彻底停下 */
     async clearPlayListAndStop() {
         this._currentMusic = null;
         this.pendingPlayId = "";
+        this.handledFailurePlayId = "";
         this.isLoading = false;
         this.autoSkipCount = 0;
+        lyricRequestSeq += 1;
         setAtom(currentMusicAtom, null);
+        setAtom(currentLyricAtom, []);
         setAtom(musicStateAtom, "stopped");
         setAtom(progressAtom, { position: 0, duration: 0 });
         setAtom(playingQualityAtom, null);
@@ -2673,6 +2795,8 @@ class TrackPlayer extends EventEmitter {
                 // 自救快照随行：直链过期时原生用它在原地换源（不跳歌），
                 // 队列快照恢复出来的曲目也靠它续上
                 audio.setTrackRecovery(toPlanPayload(target), resolved.quality ?? null);
+                // 起播位置必须在赋 src 之前写入，loadTrack 才会把 startMs 随行下发给 ExoPlayer
+                audio.prepareStartPosition(resumePosition);
             }
             audio.src = playSrc;
             audio.playbackRate = this._rate;
@@ -2716,7 +2840,7 @@ class TrackPlayer extends EventEmitter {
             return;
         }
         this.userPaused = false;
-        if (!audio.src) {
+        if (!audio.src && !(audio instanceof NativeAudioElement && audio.hasActiveTrack)) {
             if (this._currentMusic) {
                 this.play(this._currentMusic, true);
             }
@@ -2772,15 +2896,21 @@ class TrackPlayer extends EventEmitter {
         if (this.audio instanceof NativeAudioElement) {
             await this.audio.refreshState();
         }
-        if (this.audio && !this.audio.src) {
+        // 先判断当前是否在播：原生后台懒补源后 audio.src 可能为空串但原生实际正在出声，
+        // 优先走暂停避免点暂停却重新起播
+        if (this.audio && !this.audio.paused) {
+            this.pause();
+            return;
+        }
+        if (
+            this.audio &&
+            !this.audio.src &&
+            !(this.audio instanceof NativeAudioElement && this.audio.hasActiveTrack)
+        ) {
             await this.play(this._currentMusic, true);
             return;
         }
-        if (this.audio?.paused) {
-            this.resume();
-        } else {
-            this.pause();
-        }
+        this.resume();
     }
 
     private async getNextIndex(direction: 1 | -1): Promise<number> {
@@ -2791,7 +2921,7 @@ class TrackPlayer extends EventEmitter {
         const curIndex = this.getMusicIndexInPlayList(this._currentMusic);
         if (this._repeatMode === "queue") {
             if (len === 1) {
-                return curIndex;
+                return 0;
             }
             let next = curIndex;
             while (next === curIndex) {
@@ -2806,19 +2936,20 @@ class TrackPlayer extends EventEmitter {
     }
 
     async skipToNext() {
-        // 原生后端优先走队列直切：窗口里的歌不用重新解析，无缝且极快。
-        // 切过去后簿记由 itemtransition 事件统一做（onItemTransition → 对账）。
-        const audio = this.audio;
-        if (audio instanceof NativeAudioElement && audio.src && !this.isLoading) {
-            const mediaId = await audio.skipNative("next");
-            if (mediaId) {
-                return;
-            }
-        }
+        // 用户显式通过「下一首播放」插入的待播队列优先级最高（含随机/单曲循环模式）
         const pendingIndex = this.pendingNextIndex();
         if (pendingIndex >= 0) {
             await this.play(this._playList[pendingIndex], true);
             return;
+        }
+        // 原生后端优先走队列直切：窗口里的歌不用重新解析，无缝且极快。
+        // 切过去后簿记由 itemtransition 事件统一做（onItemTransition → 对账）。
+        const audio = this.audio;
+        if (audio instanceof NativeAudioElement && audio.hasActiveTrack && !this.isLoading) {
+            const mediaId = await audio.skipNative("next");
+            if (mediaId) {
+                return;
+            }
         }
         const nextIndex = await this.getNextIndex(1);
         if (nextIndex >= 0) {
@@ -2918,12 +3049,12 @@ class TrackPlayer extends EventEmitter {
         await this.play(musicItem, true);
     }
 
-    /** 单曲循环交给后端：原生 REPEAT_MODE_ONE（播完无缝重头）/ WebView audio.loop */
+    /** 单曲循环交给后端：原生 REPEAT_MODE_ONE（播完无缝重头）/ WebView audio.loop（定时关闭等曲终时临时关闭 loop） */
     private syncLoopFlag() {
         if (!this.audio) {
             return;
         }
-        this.audio.loop = this._repeatMode === "single";
+        this.audio.loop = this._repeatMode === "single" && !this.pauseAfterTrackEnd;
         // 原生侧的顺序/循环归它自己：模式变化即通知（shuffle 对应 UI 的「随机」档）
         this.pushPlaybackOrder();
     }
@@ -2934,7 +3065,11 @@ class TrackPlayer extends EventEmitter {
         this._repeatMode = next;
         this.abortNextTrackPreload();
         setAtom(repeatModeAtom, next);
-        localStorage.setItem("repeatMode", next);
+        try {
+            localStorage.setItem("repeatMode", next);
+        } catch {
+            // ignore
+        }
         this.syncLoopFlag();
         // 模式改变队列语义（single=单曲循环 / queue=随机序）：重推队列让原生重排
         this.maybePushPlan();
@@ -2966,7 +3101,11 @@ class TrackPlayer extends EventEmitter {
         if (this.audio) {
             this.audio.volume = next;
         }
-        localStorage.setItem("volume", String(next));
+        try {
+            localStorage.setItem("volume", String(next));
+        } catch {
+            // ignore
+        }
         setAtom(volumeAtom, next);
     }
 
@@ -3220,9 +3359,16 @@ class TrackPlayer extends EventEmitter {
         // 降级为「原位置重挂新音质」——大缓冲下交接间隙极短，可接受。
         if (audio instanceof NativeAudioElement) {
             const position = audio.currentTime || 0;
+            this.pendingStartPosition = position;
             await this.play(music, true, false, quality);
             this.pendingStartPosition = 0;
-            return { status: "switched", quality };
+            if (!this.isCurrentMusic(music)) {
+                return { status: "cancelled" };
+            }
+            if (!this.audio?.src && store.get(musicStateAtom) !== "playing") {
+                return { status: "failed", reason: "切换音质失败" };
+            }
+            return { status: "switched", quality: this.resolvedQuality ?? quality };
         }
         return this.switchQualitySeamless(music, quality);
     }
@@ -3320,6 +3466,7 @@ export function useCurrentLyric() {
 }
 
 export const currentLyricAtom = atom<ILyric.IParsedLrc>([]);
+let lyricRequestSeq = 0;
 
 /**
  * 本地歌曲歌词解析器（由 localMusic 模块注册，避免循环依赖）：
@@ -3330,8 +3477,11 @@ export function setLocalLyricResolver(fn: (musicItem: IMusic.IMusicItem) => Prom
     localLyricResolver = fn;
 }
 
-/** 加载当前歌曲歌词（插件接口名与桌面端一致：getLyric） */
+/** 加载当前歌曲歌词（插件接口名与桌面端一致：getLyric；切歌立刻清空旧歌词并用序号防竞态覆盖） */
 export async function loadCurrentLyric(musicItem: IMusic.IMusicItem) {
+    const reqSeq = ++lyricRequestSeq;
+    store.set(currentLyricAtom, []);
+
     let lyricSource: ILyric.ILyricSource | null = musicItem.lyric ?? null;
     if (!lyricSource && musicItem.localPath) {
         // 本地歌曲：播放列表/历史里存的条目可能没有随匹配结果更新，向本地曲库现查歌词
@@ -3344,8 +3494,14 @@ export async function loadCurrentLyric(musicItem: IMusic.IMusicItem) {
             // ignore
         }
     }
+    if (reqSeq !== lyricRequestSeq || !TrackPlayerSingleton.isCurrentMusic(musicItem)) {
+        return;
+    }
     if (!lyricSource && !musicItem.localPath) {
         const plugin = await getPluginByMedia(musicItem);
+        if (reqSeq !== lyricRequestSeq || !TrackPlayerSingleton.isCurrentMusic(musicItem)) {
+            return;
+        }
         if (plugin?.supportedMethods.includes("getLyric")) {
             try {
                 lyricSource = await pluginCall(plugin.hash, "getLyric", musicItem);
@@ -3354,6 +3510,9 @@ export async function loadCurrentLyric(musicItem: IMusic.IMusicItem) {
             }
         }
     }
+    if (reqSeq !== lyricRequestSeq || !TrackPlayerSingleton.isCurrentMusic(musicItem)) {
+        return;
+    }
     let rawLrc = lyricSource?.rawLrc ?? "";
     if (!rawLrc && lyricSource?.lrc) {
         try {
@@ -3361,6 +3520,9 @@ export async function loadCurrentLyric(musicItem: IMusic.IMusicItem) {
         } catch {
             // ignore
         }
+    }
+    if (reqSeq !== lyricRequestSeq || !TrackPlayerSingleton.isCurrentMusic(musicItem)) {
+        return;
     }
     // translation 与 rawLrc 一样是纯文本（MusicFree 插件约定），原文走 lrc 链接时它也直接可用
     const translationLrc = lyricSource?.translation ?? "";

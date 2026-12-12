@@ -5,18 +5,15 @@ import { IconChevronDown } from "./Icons";
 
 /**
  * 下拉刷新容器：根节点自身即滚动容器，内容整体随下拉位移。
- *  - 顶部下拉超过阈值后松手触发 onRefresh，刷新期间指示器保持展开，完成自动收起；
- *  - 自身不做显隐：发现页整页由外层 keepalive 负责显隐，面板常驻布局，
- *    「我的」右滑跨页时内容才能带滚动位置实时露出；
- *  - 滚动位置在 scroll 中持续记录，重新获得布局（如整页从 display:none 恢复）
- *    时经 IntersectionObserver 自动回填，避免浏览器清零 scrollTop；
- *  - 桌面浏览器里可用鼠标按住拖动模拟下拉，便于开发调试。
+ *  - 带方向/顶部起手锁定（rejected），避免中段滚回顶部时突然跳到 MAX_PULL 或劫持横滑；
+ *  - onTouchCancel 仅回弹不触发刷新；
+ *  - 追踪并清理收尾定时器，避免二次下拉途中被旧定时器清零位移。
  */
 
-const THRESHOLD = 52; // 触发刷新需要的下拉位移
-const REFRESH_H = 52; // 刷新中指示器展开的高度
-const MAX_PULL = 108; // 下拉位移上限
-const DAMPING = 0.55; // 手指距离 → 位移 的衰减系数
+const THRESHOLD = 52;
+const REFRESH_H = 52;
+const MAX_PULL = 108;
+const DAMPING = 0.55;
 
 type PtrPhase = "idle" | "pulling" | "ready" | "refreshing";
 
@@ -41,7 +38,6 @@ export default function PullToRefresh({
     const onRefreshRef = useRef(onRefresh);
     onRefreshRef.current = onRefresh;
 
-    // 手势监听与滚动位置记忆（一次绑定，onRefresh 经 ref 透传避免反复重绑）
     useEffect(() => {
         const el = rootRef.current;
         const inner = innerRef.current;
@@ -49,7 +45,6 @@ export default function PullToRefresh({
             return;
         }
 
-        // 只在真正参与布局时记录 scrollTop（display:none 期间读到的一律是 0）
         const isLaidOut = () => el.offsetParent !== null;
         const onScroll = () => {
             if (isLaidOut()) {
@@ -58,7 +53,6 @@ export default function PullToRefresh({
         };
         el.addEventListener("scroll", onScroll);
 
-        // 整页从 display:none 恢复布局时回填滚动位置（祖先 keepalive 的显隐切换）
         const io = new IntersectionObserver(() => {
             if (isLaidOut()) {
                 el.scrollTop = savedScrollRef.current;
@@ -68,13 +62,21 @@ export default function PullToRefresh({
 
         let startY = 0;
         let startX = 0;
-        let pressed = false; // 按下中才可能进入下拉，防止悬停 mousemove 误触发
-        let gesture = false; // 本次按下已被下拉刷新接管
-        let lastTouchAt = 0; // 触摸后短暂忽略鼠标事件，避免移动端双触发
-        let touchId = -1; // 手势开始时按下的触点 id；其他手指按下/抬起不参与
+        let pressed = false;
+        let gesture = false;
+        let rejected = false;
+        let lastTouchAt = 0;
+        let touchId = -1;
+        let resetTimer: number | null = null;
         const atTop = () => el.scrollTop <= 0;
 
-        /** 从 touches 里找手势正在跟踪的那个触点（多指时取 e.touches[0] 会跳到别的手指） */
+        const clearResetTimer = () => {
+            if (resetTimer !== null) {
+                window.clearTimeout(resetTimer);
+                resetTimer = null;
+            }
+        };
+
         const trackedTouch = (e: TouchEvent): Touch | null => {
             if (touchId === -1) {
                 return e.touches[0] ?? null;
@@ -88,6 +90,7 @@ export default function PullToRefresh({
         };
 
         const applyPull = (dist: number) => {
+            clearResetTimer();
             inner.style.transition = "none";
             inner.style.transform = `translateY(${dist}px)`;
             const next: PtrPhase = dist >= THRESHOLD ? "ready" : "pulling";
@@ -98,63 +101,79 @@ export default function PullToRefresh({
         };
 
         const collapse = (animated: boolean) => {
-            inner.style.transition = animated ? "transform 0.25s ease" : "none";
-            inner.style.transform = "translateY(0)";
+            clearResetTimer();
             if (phaseRef.current !== "idle") {
                 phaseRef.current = "idle";
                 setPhase("idle");
             }
+            if (animated) {
+                inner.style.transition = "transform 0.25s ease";
+                inner.style.transform = "translateY(0)";
+                resetTimer = window.setTimeout(() => {
+                    resetTimer = null;
+                    inner.style.transition = "none";
+                    inner.style.transform = "";
+                }, 260);
+            } else {
+                inner.style.transition = "none";
+                inner.style.transform = "";
+            }
         };
 
         const runRefresh = async () => {
+            clearResetTimer();
             phaseRef.current = "refreshing";
             setPhase("refreshing");
             inner.style.transition = "transform 0.25s ease";
             inner.style.transform = `translateY(${REFRESH_H}px)`;
             try {
-                // 最少展示 450ms，避免数据太快返回时指示器一闪而过
                 await Promise.all([
-                    Promise.resolve(onRefreshRef.current?.()),
-                    new Promise((r) => setTimeout(r, 450)),
+                    Promise.resolve()
+                        .then(() => onRefreshRef.current?.())
+                        .catch((e) => console.warn("[ptr] 刷新失败", e)),
+                    new Promise((r) => window.setTimeout(r, 450)),
                 ]);
             } finally {
-                inner.style.transition = "transform 0.3s ease";
-                inner.style.transform = "translateY(0)";
-                phaseRef.current = "idle";
-                setPhase("idle");
-                setTimeout(() => {
-                    inner.style.transition = "none";
-                    inner.style.transform = "";
-                }, 320);
+                collapse(true);
             }
         };
 
-        // 明显的纵向下拉才接管，避免影响横向滑动与普通滚动
         const shouldTakeOver = (x: number, y: number) => {
-            if (phaseRef.current === "refreshing" || !atTop()) {
+            if (rejected || phaseRef.current === "refreshing" || !onRefreshRef.current || !atTop()) {
                 return false;
             }
+            const dx = x - startX;
             const dy = y - startY;
-            return dy > 6 && dy > Math.abs(x - startX);
+            if (Math.abs(dx) > 8 && Math.abs(dx) >= Math.abs(dy)) {
+                rejected = true;
+                return false;
+            }
+            if (dy < -6) {
+                rejected = true;
+                return false;
+            }
+            return dy > 6 && dy > Math.abs(dx);
         };
+
         const track = (dist: number) => {
             applyPull(Math.max(0, Math.min(MAX_PULL, dist)));
         };
 
         const onTouchStart = (e: TouchEvent) => {
             lastTouchAt = Date.now();
-            // 下拉进行中另一根手指按下：不重置手势现场，继续跟原手指
             if (gesture) {
                 return;
             }
             pressed = true;
+            rejected = !onRefreshRef.current || !atTop();
             const t = e.touches[0];
             touchId = t ? t.identifier : -1;
             startY = t ? t.clientY : 0;
             startX = t ? t.clientX : 0;
         };
+
         const onTouchMove = (e: TouchEvent) => {
-            if (!pressed) {
+            if (!pressed || rejected) {
                 return;
             }
             const t = trackedTouch(e);
@@ -170,27 +189,27 @@ export default function PullToRefresh({
             e.preventDefault();
             track((t.clientY - startY) * DAMPING);
         };
-        /** 松手收尾：下拉到位触发刷新，否则回弹 */
-        const onGestureEnd = () => {
+
+        const onGestureEnd = (cancelled = false) => {
             pressed = false;
+            rejected = false;
             if (!gesture) {
                 return;
             }
             gesture = false;
-            if (phaseRef.current === "ready") {
-                runRefresh();
+            if (!cancelled && phaseRef.current === "ready") {
+                void runRefresh();
             } else {
                 collapse(true);
             }
         };
 
         const onTouchEnd = (e: TouchEvent) => {
-            // 跟踪的触点还在屏上（另一根手指先抬了）：手势继续
             if (trackedTouch(e)) {
                 return;
             }
             touchId = -1;
-            onGestureEnd();
+            onGestureEnd(false);
         };
 
         const onTouchCancel = (e: TouchEvent) => {
@@ -198,20 +217,22 @@ export default function PullToRefresh({
                 return;
             }
             touchId = -1;
-            onGestureEnd();
+            onGestureEnd(true);
         };
 
         const onMouseDown = (e: MouseEvent) => {
-            if (Date.now() - lastTouchAt < 700) {
+            if (e.button !== 0 || Date.now() - lastTouchAt < 700) {
                 return;
             }
             pressed = true;
             gesture = false;
+            rejected = !onRefreshRef.current || !atTop();
             startY = e.clientY;
             startX = e.clientX;
         };
+
         const onMouseMove = (e: MouseEvent) => {
-            if (!pressed || Date.now() - lastTouchAt < 700) {
+            if (!pressed || rejected || Date.now() - lastTouchAt < 700) {
                 return;
             }
             if (!gesture) {
@@ -224,15 +245,18 @@ export default function PullToRefresh({
             track((e.clientY - startY) * DAMPING);
         };
 
+        const onMouseEnd = () => onGestureEnd(false);
+
         el.addEventListener("touchstart", onTouchStart, { passive: true });
         el.addEventListener("touchmove", onTouchMove, { passive: false });
         el.addEventListener("touchend", onTouchEnd);
         el.addEventListener("touchcancel", onTouchCancel);
         el.addEventListener("mousedown", onMouseDown);
         el.addEventListener("mousemove", onMouseMove);
-        el.addEventListener("mouseup", onGestureEnd);
-        el.addEventListener("mouseleave", onGestureEnd);
+        el.addEventListener("mouseup", onMouseEnd);
+        el.addEventListener("mouseleave", onMouseEnd);
         return () => {
+            clearResetTimer();
             el.removeEventListener("scroll", onScroll);
             io.disconnect();
             el.removeEventListener("touchstart", onTouchStart);
@@ -241,8 +265,8 @@ export default function PullToRefresh({
             el.removeEventListener("touchcancel", onTouchCancel);
             el.removeEventListener("mousedown", onMouseDown);
             el.removeEventListener("mousemove", onMouseMove);
-            el.removeEventListener("mouseup", onGestureEnd);
-            el.removeEventListener("mouseleave", onGestureEnd);
+            el.removeEventListener("mouseup", onMouseEnd);
+            el.removeEventListener("mouseleave", onMouseEnd);
         };
     }, []);
 

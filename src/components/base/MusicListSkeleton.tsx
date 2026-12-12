@@ -28,3 +28,33 @@ export default function MusicListSkeleton({
         </div>
     );
 }
+
+/** 3 列歌单/专辑网格骨架屏 */
+export function SheetGridSkeleton({ count = 9 }: { count?: number }) {
+    return (
+        <div className="sheet-grid" aria-hidden>
+            {Array.from({ length: count }, (_, i) => (
+                <div key={i} className="sheet-card-h">
+                    <div className="skeleton-bone sk-grid-cover" />
+                    <div className="skeleton-bone sk-grid-title" />
+                    <div className="skeleton-bone sk-grid-title short" />
+                </div>
+            ))}
+        </div>
+    );
+}
+
+/** 横滑歌单行骨架屏（用于首页推荐歌单加载态，防止下方内容跳动） */
+export function SheetHScrollSkeleton({ count = 4 }: { count?: number }) {
+    return (
+        <div className="hscroll" aria-hidden>
+            {Array.from({ length: count }, (_, i) => (
+                <div key={i} className="sheet-card-h">
+                    <div className="skeleton-bone sk-grid-cover" />
+                    <div className="skeleton-bone sk-grid-title" />
+                    <div className="skeleton-bone sk-grid-title short" />
+                </div>
+            ))}
+        </div>
+    );
+}

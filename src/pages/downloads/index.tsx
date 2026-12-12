@@ -19,7 +19,7 @@ import { showToast } from "@/core/uiAtoms";
 import MusicList from "@/components/base/MusicList";
 import PlayAllBar from "@/components/base/PlayAllBar";
 import SelectActionsBar from "@/components/base/SelectActionsBar";
-import ListSearchBar from "@/components/base/ListSearchBar";
+import ListSearchBar, { ListSearchEmpty } from "@/components/base/ListSearchBar";
 import { useDownloadsMultiSelect } from "@/hooks/useDownloadsMultiSelect";
 import { useListSearch } from "@/hooks/useListSearch";
 import { IconBack, IconPause, IconPlay, IconRefresh, IconSearch, IconStop, IconTrash } from "@/components/base/Icons";
@@ -178,15 +178,16 @@ export default function DownloadsPage() {
     }, []);
 
     return (
-        <div className={multi.selectMode ? "page selecting" : "page"} style={{ padding: 0 }}>
+        <div className={multi.selectMode ? "page selecting" : "page"}>
             <div className="sub-header">
-                <button className="icon-btn" onClick={() => goBack()}>
+                <button className="icon-btn" aria-label="返回" onClick={() => goBack()}>
                     <IconBack size={22} />
                 </button>
                 <span className="sub-header-title">我的下载</span>
                 <div className="sub-header-actions">
                     <button
                         className="icon-btn"
+                        aria-label="搜索下载记录"
                         onClick={() => (search.open ? search.close() : search.setOpen(true))}
                         title="搜索下载记录"
                     >
@@ -194,7 +195,9 @@ export default function DownloadsPage() {
                     </button>
                 </div>
             </div>
-            {search.open && <ListSearchBar search={search} placeholder="搜索下载记录" />}
+            {search.open && (
+                <ListSearchBar search={search} placeholder="搜索下载记录" hideEmptyTip />
+            )}
 
             {queueView.tasks.length > 0 && <DownloadProgressBar />}
 
@@ -212,6 +215,7 @@ export default function DownloadsPage() {
                             onDeselectAll={multi.deselectAll}
                         />
                     )}
+                    <ListSearchEmpty search={search} />
                     <MusicList
                         musicList={viewMusic}
                         listId="downloads"

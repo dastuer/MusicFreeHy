@@ -13,11 +13,10 @@ export default function SettingsSubPage({
     return (
         <div className="page">
             <div className="sub-header">
-                <button className="icon-btn" onClick={() => goBack()}>
+                <button className="icon-btn" aria-label="返回" onClick={() => goBack()}>
                     <IconBack size={22} />
                 </button>
                 <span className="sub-header-title">{title}</span>
-                <span style={{ width: 44 }} />
             </div>
             {children}
         </div>

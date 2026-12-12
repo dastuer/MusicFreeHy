@@ -1,4 +1,4 @@
-import type { ComponentType } from "react";
+import type { ComponentType, HTMLAttributes } from "react";
 import { atom, getDefaultStore } from "jotai";
 import { atomWithReset } from "jotai/utils";
 import type { IUpdateManifest, ILocalVersion } from "./appUpdate";
@@ -13,6 +13,8 @@ export const queueOpenAtom = atom(false);
 export const homeTabAtom = atom<"recommend" | "sheets" | "toplist">("recommend");
 /** 全局侧边栏抽屉（发现 / 我的页左上角入口） */
 export const drawerOpenAtom = atom(false);
+/** 当前处于多选操作栏挂载中的页面数（>0 时隐藏底部悬浮迷你播放条，避免两层底栏叠加） */
+export const multiSelectCountAtom = atom(0);
 
 export function openDrawer() {
     getDefaultStore().set(drawerOpenAtom, true);
@@ -27,22 +29,57 @@ export function closeDrawer() {
 export interface IToastItem {
     id: number;
     content: string;
+    leaving?: boolean;
 }
 
 const toastSeed = { current: 0 };
+const toastTimers = new Map<number, { fade: number; remove: number }>();
+const TOAST_MAX = 3;
+const TOAST_FADE_MS = 200;
 
 export const toastsAtom = atom<IToastItem[]>([]);
 
+function clearToastTimers(id: number) {
+    const t = toastTimers.get(id);
+    if (t) {
+        window.clearTimeout(t.fade);
+        window.clearTimeout(t.remove);
+        toastTimers.delete(id);
+    }
+}
+
 export function showToast(content: string, duration = 2400) {
     const store = getDefaultStore();
-    const id = ++toastSeed.current;
-    store.set(toastsAtom, [...store.get(toastsAtom), { id, content }]);
-    setTimeout(() => {
+    const list = store.get(toastsAtom);
+    // 连续相同文案去重：刷新停留时长而非刷屏堆叠
+    const dup = list.find((it) => it.content === content && !it.leaving);
+    const id = dup ? dup.id : ++toastSeed.current;
+    if (dup) {
+        clearToastTimers(id);
+    } else {
+        const next = [...list, { id, content }];
+        while (next.length > TOAST_MAX) {
+            const dropped = next.shift();
+            if (dropped) {
+                clearToastTimers(dropped.id);
+            }
+        }
+        store.set(toastsAtom, next);
+    }
+    const fade = window.setTimeout(() => {
+        store.set(
+            toastsAtom,
+            store.get(toastsAtom).map((it) => (it.id === id ? { ...it, leaving: true } : it)),
+        );
+    }, Math.max(400, duration - TOAST_FADE_MS));
+    const remove = window.setTimeout(() => {
+        toastTimers.delete(id);
         store.set(
             toastsAtom,
             store.get(toastsAtom).filter((it) => it.id !== id),
         );
     }, duration);
+    toastTimers.set(id, { fade, remove });
 }
 
 /** ---------- 歌曲操作菜单（长按 / 更多按钮弹出） ---------- */
@@ -89,13 +126,20 @@ export function closeAddToSheet() {
     getDefaultStore().set(addToSheetAtom, null);
 }
 
-/** ---------- 输入对话框（新建/重命名歌单等） ---------- */
+/** ---------- 输入 / 确认对话框（新建歌单、自定义定时、二次确认等） ---------- */
 
 export interface IPromptState {
     title: string;
+    /** 确认框或输入说明副文案 */
+    message?: string;
+    /** prompt = 带输入框（默认）；confirm = 纯二次确认框 */
+    mode?: "prompt" | "confirm";
     placeholder?: string;
     defaultValue?: string;
+    inputMode?: HTMLAttributes<HTMLInputElement>["inputMode"];
     confirmText?: string;
+    cancelText?: string;
+    danger?: boolean;
     onConfirm: (value: string) => void;
 }
 
@@ -103,6 +147,25 @@ export const promptAtom = atomWithReset<IPromptState | null>(null);
 
 export function openPrompt(state: IPromptState) {
     getDefaultStore().set(promptAtom, state);
+}
+
+export function openConfirm(state: {
+    title: string;
+    message?: string;
+    confirmText?: string;
+    cancelText?: string;
+    danger?: boolean;
+    onConfirm: () => void;
+}) {
+    getDefaultStore().set(promptAtom, {
+        title: state.title,
+        message: state.message,
+        mode: "confirm",
+        confirmText: state.confirmText ?? "确定",
+        cancelText: state.cancelText ?? "取消",
+        danger: state.danger,
+        onConfirm: () => state.onConfirm(),
+    });
 }
 
 export function closePrompt() {
@@ -147,12 +210,22 @@ export function closeAudioEffectSheet() {
 
 /** ---------- 歌词翻译显示（播放页双行渲染，设置页开关） ---------- */
 
-export const lyricTranslationAtom = atom(
-    localStorage.getItem("lyricShowTranslation") !== "false",
-);
+function readLyricTranslation(): boolean {
+    try {
+        return localStorage.getItem("lyricShowTranslation") !== "false";
+    } catch {
+        return true;
+    }
+}
+
+export const lyricTranslationAtom = atom(readLyricTranslation());
 
 export function setLyricTranslation(enabled: boolean) {
-    localStorage.setItem("lyricShowTranslation", String(enabled));
+    try {
+        localStorage.setItem("lyricShowTranslation", String(enabled));
+    } catch {
+        // ignore quota errors
+    }
     getDefaultStore().set(lyricTranslationAtom, enabled);
 }
 

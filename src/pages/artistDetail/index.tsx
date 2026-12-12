@@ -6,16 +6,14 @@ import { getPlugins } from "@/core/ipc";
 import { TrackPlayerSingleton } from "@/core/trackPlayer";
 import MusicList from "@/components/base/MusicList";
 import AutoLoadMore from "@/components/base/AutoLoadMore";
-import MusicListSkeleton from "@/components/base/MusicListSkeleton";
-import Spinner from "@/components/base/Spinner";
+import MusicListSkeleton, { SheetGridSkeleton } from "@/components/base/MusicListSkeleton";
 import Cover from "@/components/base/Cover";
-import { IconBack, IconSearch } from "@/components/base/Icons";
+import { IconBack, IconSearch, IconHeadphone } from "@/components/base/Icons";
 import PlayAllBar from "@/components/base/PlayAllBar";
-import ListSearchBar from "@/components/base/ListSearchBar";
+import ListSearchBar, { ListSearchEmpty } from "@/components/base/ListSearchBar";
 import { useListSearch } from "@/hooks/useListSearch";
 import { showToast } from "@/core/uiAtoms";
-import { formatPlayCount , cssUrl } from "@/core/utils";
-import { IconHeadphone } from "@/components/base/Icons";
+import { formatPlayCount, cssUrl } from "@/core/utils";
 
 /** 歌手详情页：getArtistWorks（单曲 / 专辑两个标签） */
 
@@ -32,6 +30,7 @@ export default function ArtistDetailPage() {
     const [loading, setLoading] = useState(true);
     const [loadingMore, setLoadingMore] = useState(false);
     const [error, setError] = useState<string | null>(null);
+    const [reloadTick, setReloadTick] = useState(0);
     // 吸顶顶栏：滚过 hero 后变实底并显示歌手名
     const topbarRef = useRef<HTMLDivElement | null>(null);
     const heroRef = useRef<HTMLDivElement | null>(null);
@@ -79,7 +78,7 @@ export default function ArtistDetailPage() {
             cancelled = true;
         };
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [artistItem, plugins, sourceHash, worksType]);
+    }, [artistItem, plugins, sourceHash, worksType, reloadTick]);
 
     const loadMore = async () => {
         if (!artistItem || loadingMore || isEnd) {
@@ -124,13 +123,24 @@ export default function ArtistDetailPage() {
     };
 
     if (!artistItem) {
-        return <div className="empty-tip">歌手不存在</div>;
+        return (
+            <div className="page">
+                <div className="sub-header">
+                    <button className="icon-btn" aria-label="返回" onClick={() => goBack()}>
+                        <IconBack size={22} />
+                    </button>
+                    <span className="sub-header-title">歌手</span>
+                </div>
+                <div className="empty-tip">歌手不存在</div>
+            </div>
+        );
     }
+
+    const avatarUrl = artistItem.avatar ?? artistItem.artwork;
 
     return (
         <div
             className="page"
-            style={{ padding: 0 }}
             onScroll={(e) => {
                 const topbar = topbarRef.current;
                 const hero = heroRef.current;
@@ -164,22 +174,15 @@ export default function ArtistDetailPage() {
                     </div>
                 )}
             </div>
-            {worksType === "music" && search.open && <ListSearchBar search={search} />}
+            {worksType === "music" && search.open && <ListSearchBar search={search} hideEmptyTip />}
             <div className="detail-hero" ref={heroRef}>
                 <div
                     className="detail-hero-bg"
-                    style={{
-                        backgroundImage: cssUrl(artistItem.avatar ?? artistItem.artwork),
-                    }}
+                    style={avatarUrl ? { backgroundImage: cssUrl(avatarUrl) } : undefined}
                 />
                 <div className="detail-hero-content">
-                    <Cover
-                        src={artistItem.avatar ?? artistItem.artwork}
-                        size={96}
-                        radius={48}
-                        fallbackSize={40}
-                    />
-                    <div style={{ flex: 1, minWidth: 0 }}>
+                    <Cover src={avatarUrl} size={96} radius={48} fallbackSize={40} />
+                    <div className="detail-hero-info">
                         <div className="detail-hero-title">{artistItem.name}</div>
                         {artistItem.worksNum ? (
                             <div className="detail-hero-meta">{artistItem.worksNum} 个作品</div>
@@ -188,19 +191,19 @@ export default function ArtistDetailPage() {
                 </div>
             </div>
 
-            <div className="search-tabs" style={{ padding: "14px 16px 6px" }}>
-                <span
+            <div className="search-tabs detail-tabs">
+                <button
                     className={`search-tab ${worksType === "music" ? "active" : ""}`}
                     onClick={() => switchWorksType("music")}
                 >
                     单曲
-                </span>
-                <span
+                </button>
+                <button
                     className={`search-tab ${worksType === "album" ? "active" : ""}`}
                     onClick={() => switchWorksType("album")}
                 >
                     专辑
-                </span>
+                </button>
             </div>
 
             {worksType === "music" && (
@@ -222,53 +225,59 @@ export default function ArtistDetailPage() {
 
             {loading ? (
                 worksType === "album" ? (
-                    <div className="loading-tip loading-spin" style={{ paddingTop: 60 }}>
-                        <Spinner size={20} />
-                        加载中…
-                    </div>
+                    <SheetGridSkeleton count={6} />
                 ) : (
                     <MusicListSkeleton showIndex={false} />
                 )
             ) : error && !musicList.length && !albums.length ? (
-                <div className="error-tip">{error}</div>
+                <div className="error-tip">
+                    <span>{error}</span>
+                    <button className="pill" onClick={() => setReloadTick((t) => t + 1)}>
+                        重新加载
+                    </button>
+                </div>
             ) : (
                 <>
                     {worksType === "music" && (
-                        <MusicList
-                            musicList={viewList}
-                            listId={`artist:${artistItem.platform}-${artistItem.id}:music`}
-                            showIndex={false}
-                        />
+                        <>
+                            <ListSearchEmpty search={search} />
+                            <MusicList
+                                musicList={viewList}
+                                listId={`artist:${artistItem.platform}-${artistItem.id}:music`}
+                                showIndex={false}
+                            />
+                            {!musicList.length && <div className="empty-tip">没有找到单曲</div>}
+                        </>
                     )}
-                    {worksType === "album" && (
-                        <div className="sheet-grid">
-                            {albums.map((it) => (
-                                <div
-                                    key={`${it.platform}-${it.id}`}
-                                    className="sheet-card-h"
-                                    onClick={() => navigate("albumDetail", { albumItem: it })}
-                                >
-                                    <Cover src={it.artwork} radius={12} className="sheet-grid-cover">
-                                        <span className="card-playcount">
-                                            <IconHeadphone size={11} />
-                                            {formatPlayCount(it.worksNum)}
-                                        </span>
-                                    </Cover>
-                                    <div className="card-title">{it.title}</div>
+                    {worksType === "album" &&
+                        (albums.length ? (
+                            <div className="sheet-grid">
+                                {albums.map((it) => (
                                     <div
-                                        style={{
-                                            fontSize: 11,
-                                            color: "var(--text-tertiary)",
-                                            marginTop: -2,
-                                        }}
+                                        key={`${it.platform}-${it.id}`}
+                                        className="sheet-card-h"
+                                        onClick={() => navigate("albumDetail", { albumItem: it })}
                                     >
-                                        {it.date ?? ""}
+                                        <Cover
+                                            src={it.artwork}
+                                            radius={12}
+                                            className="sheet-grid-cover"
+                                        >
+                                            {it.worksNum ? (
+                                                <span className="card-playcount">
+                                                    <IconHeadphone size={11} />
+                                                    {formatPlayCount(it.worksNum)}
+                                                </span>
+                                            ) : null}
+                                        </Cover>
+                                        <div className="card-title">{it.title}</div>
+                                        {it.date && <div className="card-meta-sub">{it.date}</div>}
                                     </div>
-                                </div>
-                            ))}
-                            {!albums.length && <div className="empty-tip">没有找到专辑</div>}
-                        </div>
-                    )}
+                                ))}
+                            </div>
+                        ) : (
+                            <div className="empty-tip">没有找到专辑</div>
+                        ))}
                     <AutoLoadMore
                         onLoadMore={loadMore}
                         loadingMore={loadingMore}

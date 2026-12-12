@@ -33,7 +33,7 @@ import {
     setAudioCacheLimitMB,
 } from "@/core/audioCache";
 import { showToast, openMusicActions, openSingleSelect, lyricTranslationAtom, setLyricTranslation } from "@/core/uiAtoms";
-import { IconBack, IconTrash } from "@/components/base/Icons";
+import { IconBack, IconChevronRight, IconTrash } from "@/components/base/Icons";
 
 const THEME_OPTIONS = [
     { value: "light", label: "浅色" },
@@ -131,6 +131,7 @@ const QUALITY_OPTIONS: { key: IMusic.IQualityKey; label: string }[] = [
 
     const pickCacheLimit = () =>
         openSingleSelect({
+            title: "缓存上限",
             options: AUDIO_CACHE_LIMIT_OPTIONS,
             value: String(cacheLimit),
             onSelect: (v) => {
@@ -174,35 +175,42 @@ const QUALITY_OPTIONS: { key: IMusic.IQualityKey; label: string }[] = [
     return (
         <div className="page">
             <div className="sub-header">
-                <button className="icon-btn" onClick={() => goBack()}>
+                <button className="icon-btn" aria-label="返回" onClick={() => goBack()}>
                     <IconBack size={22} />
                 </button>
                 <span className="sub-header-title">设置</span>
-                <span style={{ width: 44 }} />
             </div>
 
             <div className="settings-group">
                 <div className="settings-group-title">外观</div>
-                <div className="settings-row" onClick={pickTheme}>
+                <div className="settings-row clickable" onClick={pickTheme}>
                     <span className="settings-row-label">主题</span>
                     <span className="settings-value">{themeLabel}</span>
-                    <span className="settings-value">›</span>
+                    <span className="settings-chevron">
+                        <IconChevronRight size={16} />
+                    </span>
                 </div>
             </div>
 
             <div className="settings-group">
                 <div className="settings-group-title">播放</div>
-                <div className="settings-row" onClick={pickQuality}>
+                <div className="settings-row clickable" onClick={pickQuality}>
                     <span className="settings-row-label">默认音质</span>
                     <span className="settings-value">{qualityLabel}</span>
-                    <span className="settings-value">›</span>
+                    <span className="settings-chevron">
+                        <IconChevronRight size={16} />
+                    </span>
                 </div>
                 <div
-                    className="settings-row"
+                    className="settings-row clickable"
                     onClick={() => {
                         const next = !rememberProgress;
                         setRememberProgress(next);
-                        localStorage.setItem("rememberProgress", String(next));
+                        try {
+                            localStorage.setItem("rememberProgress", String(next));
+                        } catch {
+                            /* 忽略配额错误 */
+                        }
                         showToast(next ? "已记忆播放进度" : "已关闭进度记忆");
                     }}
                 >
@@ -210,7 +218,7 @@ const QUALITY_OPTIONS: { key: IMusic.IQualityKey; label: string }[] = [
                     <div className={`plugin-switch ${rememberProgress ? "on" : ""}`} />
                 </div>
                 <div
-                    className="settings-row"
+                    className="settings-row clickable"
                     onClick={() => {
                         const next = !showTranslation;
                         setLyricTranslation(next);
@@ -221,7 +229,7 @@ const QUALITY_OPTIONS: { key: IMusic.IQualityKey; label: string }[] = [
                     <div className={`plugin-switch ${showTranslation ? "on" : ""}`} />
                 </div>
                 <div
-                    className="settings-row"
+                    className="settings-row clickable"
                     onClick={() => {
                         const next = !allowCoPlay;
                         setAllowCoPlayState(next);
@@ -235,7 +243,7 @@ const QUALITY_OPTIONS: { key: IMusic.IQualityKey; label: string }[] = [
                 </div>
                 {isAndroidNative() && (
                     <div
-                        className="settings-row"
+                        className="settings-row clickable"
                         onClick={() => {
                             const next = !allowAudioOffload;
                             setAllowAudioOffloadState(next);
@@ -254,7 +262,7 @@ const QUALITY_OPTIONS: { key: IMusic.IQualityKey; label: string }[] = [
                 )}
                 {isAndroidNative() && (
                     <div
-                        className="settings-row"
+                        className="settings-row clickable"
                         onClick={() => {
                             if (batteryIgnored) {
                                 showToast("已忽略电池优化，后台播放更稳定");
@@ -271,26 +279,32 @@ const QUALITY_OPTIONS: { key: IMusic.IQualityKey; label: string }[] = [
                         <span className="settings-value">
                             {batteryIgnored === null ? "" : batteryIgnored ? "已开启" : "未开启"}
                         </span>
-                        <span className="settings-value">›</span>
+                        <span className="settings-chevron">
+                            <IconChevronRight size={16} />
+                        </span>
                     </div>
                 )}
             </div>
 
             <div className="settings-group">
                 <div className="settings-group-title">缓存</div>
-                <div className="settings-row" onClick={pickCacheLimit}>
+                <div className="settings-row clickable" onClick={pickCacheLimit}>
                     <span className="settings-row-label">缓存上限</span>
                     <span className="settings-value">{getAudioCacheLimitLabel(cacheLimit)}</span>
-                    <span className="settings-value">›</span>
+                    <span className="settings-chevron">
+                        <IconChevronRight size={16} />
+                    </span>
                 </div>
-                <div className="settings-row" onClick={clearCache}>
+                <div className="settings-row clickable" onClick={clearCache}>
                     <span className="settings-row-label">清理缓存</span>
                     <span className="settings-value">
                         {cacheStats.count
                             ? `${cacheStats.count} 首 · ${formatAudioCacheSize(cacheStats.size)}`
                             : "无缓存"}
                     </span>
-                    <span className="settings-value">›</span>
+                    <span className="settings-chevron">
+                        <IconChevronRight size={16} />
+                    </span>
                 </div>
             </div>
 
@@ -298,14 +312,16 @@ const QUALITY_OPTIONS: { key: IMusic.IQualityKey; label: string }[] = [
                 <div className="settings-group">
                     <div className="settings-group-title">下载</div>
                     <div
-                        className="settings-row"
+                        className="settings-row clickable"
                         onClick={() => navigate("folderSelect", { mode: "single" })}
                     >
                         <span className="settings-row-label">保存位置</span>
                         <span className="settings-value ellipsis">
                             {downloadSaveTargetLabel(getDownloadSaveTarget())}
                         </span>
-                        <span className="settings-value">›</span>
+                        <span className="settings-chevron">
+                            <IconChevronRight size={16} />
+                        </span>
                     </div>
                 </div>
             )}
@@ -313,10 +329,12 @@ const QUALITY_OPTIONS: { key: IMusic.IQualityKey; label: string }[] = [
             {!isNative() && (
                 <div className="settings-group">
                     <div className="settings-group-title">网络</div>
-                    <div className="settings-row" onClick={() => navigate("settingsProxy")}>
+                    <div className="settings-row clickable" onClick={() => navigate("settingsProxy")}>
                         <span className="settings-row-label">伴生代理</span>
                         <span className="settings-value">{proxy ? "已设置" : "默认"}</span>
-                        <span className="settings-value">›</span>
+                        <span className="settings-chevron">
+                            <IconChevronRight size={16} />
+                        </span>
                     </div>
                 </div>
             )}
@@ -324,7 +342,7 @@ const QUALITY_OPTIONS: { key: IMusic.IQualityKey; label: string }[] = [
             <div className="settings-group">
                 <div className="settings-group-title">关于</div>
                 <div
-                    className="settings-row"
+                    className="settings-row clickable"
                     onClick={() => {
                         if (checkingUpdate) {
                             return;
@@ -342,10 +360,14 @@ const QUALITY_OPTIONS: { key: IMusic.IQualityKey; label: string }[] = [
                     <span className="settings-value">
                         {checkingUpdate ? "检查中…" : appVersion}
                     </span>
-                    {!checkingUpdate && <span className="settings-value">›</span>}
+                    {!checkingUpdate && (
+                        <span className="settings-chevron">
+                            <IconChevronRight size={16} />
+                        </span>
+                    )}
                 </div>
                 <div
-                    className="settings-row"
+                    className="settings-row clickable"
                     onClick={() =>
                         openMusicActions({
                             musicItem: {} as any,
@@ -361,7 +383,9 @@ const QUALITY_OPTIONS: { key: IMusic.IQualityKey; label: string }[] = [
                     }
                 >
                     <span className="settings-row-label">关于本项目</span>
-                    <span className="settings-value">›</span>
+                    <span className="settings-chevron">
+                        <IconChevronRight size={16} />
+                    </span>
                 </div>
             </div>
         </div>

@@ -11,7 +11,7 @@ import MusicListSkeleton from "@/components/base/MusicListSkeleton";
 import Cover from "@/components/base/Cover";
 import PlayAllBar from "@/components/base/PlayAllBar";
 import SelectActionsBar from "@/components/base/SelectActionsBar";
-import ListSearchBar from "@/components/base/ListSearchBar";
+import ListSearchBar, { ListSearchEmpty } from "@/components/base/ListSearchBar";
 import { useMusicMultiSelect } from "@/hooks/useMusicMultiSelect";
 import { useListSearch } from "@/hooks/useListSearch";
 import { IconBack, IconSearch } from "@/components/base/Icons";
@@ -30,6 +30,7 @@ export default function TopListDetailPage() {
     const [loading, setLoading] = useState(true);
     const [loadingMore, setLoadingMore] = useState(false);
     const [error, setError] = useState<string | null>(null);
+    const [reloadTick, setReloadTick] = useState(0);
     // 吸顶顶栏：滚过 hero 后变实底并显示榜单名
     const topbarRef = useRef<HTMLDivElement | null>(null);
     const heroRef = useRef<HTMLDivElement | null>(null);
@@ -69,7 +70,7 @@ export default function TopListDetailPage() {
             cancelled = true;
         };
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [topListItem, plugins, sourceHash]);
+    }, [topListItem, plugins, sourceHash, reloadTick]);
 
     const loadMore = async () => {
         if (!topListItem || loadingMore || isEnd) {
@@ -109,7 +110,17 @@ export default function TopListDetailPage() {
     }, [topListItem]);
 
     if (!topListItem) {
-        return <div className="empty-tip">榜单不存在</div>;
+        return (
+            <div className="page">
+                <div className="sub-header">
+                    <button className="icon-btn" aria-label="返回" onClick={() => goBack()}>
+                        <IconBack size={22} />
+                    </button>
+                    <span className="sub-header-title">排行榜</span>
+                </div>
+                <div className="empty-tip">榜单不存在</div>
+            </div>
+        );
     }
 
     const playAll = () => {
@@ -127,7 +138,6 @@ export default function TopListDetailPage() {
     return (
         <div
             className={multi.selectMode ? "page selecting" : "page"}
-            style={{ padding: 0 }}
             onScroll={(e) => {
                 const topbar = topbarRef.current;
                 const hero = heroRef.current;
@@ -159,17 +169,19 @@ export default function TopListDetailPage() {
                     </button>
                 </div>
             </div>
-            {search.open && <ListSearchBar search={search} />}
+            {search.open && <ListSearchBar search={search} hideEmptyTip />}
             <div className="detail-hero" ref={heroRef}>
                 <div
                     className="detail-hero-bg"
-                    style={{
-                        backgroundImage: cssUrl(topListItem.artwork),
-                    }}
+                    style={
+                        topListItem.artwork
+                            ? { backgroundImage: cssUrl(topListItem.artwork) }
+                            : undefined
+                    }
                 />
                 <div className="detail-hero-content">
                     <Cover src={topListItem.artwork} size={116} radius={12} fallbackSize={44} />
-                    <div style={{ flex: 1, minWidth: 0 }}>
+                    <div className="detail-hero-info">
                         <div className="detail-hero-title">{topListItem.title}</div>
                         {topListItem.description && (
                             <div className="detail-hero-meta">{topListItem.description}</div>
@@ -192,9 +204,15 @@ export default function TopListDetailPage() {
             {loading ? (
                 <MusicListSkeleton />
             ) : error && !musicList.length ? (
-                <div className="error-tip">{error}</div>
+                <div className="error-tip">
+                    <span>{error}</span>
+                    <button className="pill" onClick={() => setReloadTick((t) => t + 1)}>
+                        重新加载
+                    </button>
+                </div>
             ) : (
                 <>
+                    <ListSearchEmpty search={search} />
                     <MusicList
                         musicList={viewList}
                         listId={`toplist:${topListItem.platform}-${topListItem.id}`}
@@ -218,6 +236,7 @@ export default function TopListDetailPage() {
                             onCollect={multi.startCollect}
                         />
                     )}
+                    {!musicList.length && <div className="empty-tip">榜单暂时没有歌曲</div>}
                 </>
             )}
         </div>

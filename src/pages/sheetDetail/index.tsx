@@ -20,7 +20,7 @@ import MusicListSkeleton from "@/components/base/MusicListSkeleton";
 import Cover from "@/components/base/Cover";
 import PlayAllBar from "@/components/base/PlayAllBar";
 import SelectActionsBar from "@/components/base/SelectActionsBar";
-import ListSearchBar from "@/components/base/ListSearchBar";
+import ListSearchBar, { ListSearchEmpty } from "@/components/base/ListSearchBar";
 import { useMusicMultiSelect } from "@/hooks/useMusicMultiSelect";
 import { useListSearch } from "@/hooks/useListSearch";
 import { IconBack, IconEdit, IconMore, IconSearch, IconTrash } from "@/components/base/Icons";
@@ -50,6 +50,7 @@ export default function SheetDetailPage() {
     const [loading, setLoading] = useState(true);
     const [loadingMore, setLoadingMore] = useState(false);
     const [error, setError] = useState<string | null>(null);
+    const [reloadTick, setReloadTick] = useState(0);
     // 吸顶顶栏：滚过 hero 后变实底并显示歌单名
     const topbarRef = useRef<HTMLDivElement | null>(null);
     const heroRef = useRef<HTMLDivElement | null>(null);
@@ -101,7 +102,7 @@ export default function SheetDetailPage() {
             cancelled = true;
         };
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [userSheetId, sheetItem, plugins, sourceHash]);
+    }, [userSheetId, sheetItem, plugins, sourceHash, reloadTick]);
 
     const loadMore = async () => {
         if (!sheetItem || loadingMore || isEnd) {
@@ -157,7 +158,17 @@ export default function SheetDetailPage() {
     }, [userSheetId, sheetItem]);
 
     if (!userSheetId && !sheetItem) {
-        return <div className="empty-tip">歌单不存在</div>;
+        return (
+            <div className="page">
+                <div className="sub-header">
+                    <button className="icon-btn" aria-label="返回" onClick={() => goBack()}>
+                        <IconBack size={22} />
+                    </button>
+                    <span className="sub-header-title">歌单</span>
+                </div>
+                <div className="empty-tip">歌单不存在</div>
+            </div>
+        );
     }
 
     const listId = userSheetId
@@ -199,7 +210,6 @@ export default function SheetDetailPage() {
     return (
         <div
             className={multi.selectMode ? "page selecting" : "page"}
-            style={{ padding: 0 }}
             onScroll={(e) => {
                 const topbar = topbarRef.current;
                 const hero = heroRef.current;
@@ -280,17 +290,15 @@ export default function SheetDetailPage() {
                 )}
                 </div>
             </div>
-            {search.open && <ListSearchBar search={search} />}
+            {search.open && <ListSearchBar search={search} hideEmptyTip />}
             <div className="detail-hero" ref={heroRef}>
                 <div
                     className="detail-hero-bg"
-                    style={{
-                        backgroundImage: cssUrl(coverSrc),
-                    }}
+                    style={coverSrc ? { backgroundImage: cssUrl(coverSrc) } : undefined}
                 />
                 <div className="detail-hero-content">
                     <Cover src={coverSrc} size={116} radius={12} fallbackSize={44} />
-                    <div style={{ flex: 1, minWidth: 0 }}>
+                    <div className="detail-hero-info">
                         <div className="detail-hero-title">{info?.title ?? "加载中…"}</div>
                         <div className="detail-hero-meta">{subtitle}</div>
                     </div>
@@ -311,9 +319,18 @@ export default function SheetDetailPage() {
             {loading ? (
                 <MusicListSkeleton />
             ) : error && !musicList.length ? (
-                <div className="error-tip">{error}</div>
+                <div className="error-tip">
+                    <span>{error}</span>
+                    <button
+                        className="pill"
+                        onClick={() => setReloadTick((t) => t + 1)}
+                    >
+                        重新加载
+                    </button>
+                </div>
             ) : (
                 <>
+                    <ListSearchEmpty search={search} />
                     <MusicList
                         musicList={viewList}
                         listId={listId}
@@ -345,9 +362,19 @@ export default function SheetDetailPage() {
                             }
                         />
                     )}
-                    {userSheetId === LIKES_SHEET_ID && !musicList.length && (
-                        <div className="empty-tip">还没有喜欢的音乐
-                            <br />长按或点歌曲右侧的红心把它收进来
+                    {!musicList.length && (
+                        <div className="empty-tip">
+                            {userSheetId === LIKES_SHEET_ID ? (
+                                <>
+                                    还没有喜欢的音乐
+                                    <br />
+                                    点歌曲右侧更多或播放页红心即可收进来
+                                </>
+                            ) : userSheetId ? (
+                                "这个歌单还是空的，快去收藏喜欢的歌曲吧"
+                            ) : (
+                                "歌单里暂时没有歌曲"
+                            )}
                         </div>
                     )}
                 </>

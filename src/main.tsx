@@ -4,9 +4,11 @@ import App from "./App";
 import { setupNativeStatusBar } from "./core/native";
 import { setupSystemBack } from "./core/systemBack";
 import { detectProxy } from "./core/net";
+import { initThemeSync } from "./core/theme";
 import "./styles/global.css";
 
-void setupNativeStatusBar();
+const initialTheme = initThemeSync();
+void setupNativeStatusBar(initialTheme);
 setupSystemBack();
 
 // 先探测同源内置代理再渲染：插件 Worker 初始化 / WebDAV / 媒体直链都依赖它的结果

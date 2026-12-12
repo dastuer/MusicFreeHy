@@ -21,20 +21,32 @@ export default function SourceSelectSheet() {
     const plugins = useUsablePlugins();
     const defaultHash = useDefaultPluginHash();
 
-    // 系统返回先收起面板
     useBackLayer(open, "source-select", closeSourceSelect);
 
     if (!open) {
         return null;
     }
 
+    const select = (hash: string) => {
+        setGlobalSource(hash);
+        closeSourceSelect();
+    };
+
     return (
         <div className="sheet-mask" onClick={() => closeSourceSelect()}>
-            <div className="add-sheet-panel" onClick={(e) => e.stopPropagation()}>
-                <div className="add-sheet-list no-title">
-                    <div
-                        className="add-sheet-row"
-                        onClick={() => setGlobalSource(AUTO_SOURCE)}
+            <div
+                className="add-sheet-panel"
+                role="dialog"
+                aria-modal="true"
+                aria-label="选择音源"
+                onClick={(e) => e.stopPropagation()}
+            >
+                <div className="sheet-handle" />
+                <div className="add-sheet-header">选择音源</div>
+                <div className="add-sheet-list">
+                    <button
+                        className={`add-sheet-row${current === AUTO_SOURCE ? " active" : ""}`}
+                        onClick={() => select(AUTO_SOURCE)}
                     >
                         <div className="add-sheet-row-info">
                             <div className="add-sheet-row-title">自动</div>
@@ -44,28 +56,31 @@ export default function SourceSelectSheet() {
                                 <IconCheck size={17} />
                             </span>
                         )}
-                    </div>
-                    {plugins.map((p) => (
-                        <div
-                            key={p.hash}
-                            className="add-sheet-row"
-                            onClick={() => setGlobalSource(p.hash)}
-                        >
-                            <div className="add-sheet-row-info">
-                                <div className="add-sheet-row-title">
-                                    {p.name}
-                                    {defaultHash === p.hash && (
-                                        <span className="plugin-badge">默认</span>
-                                    )}
+                    </button>
+                    {plugins.map((p) => {
+                        const active = current === p.hash;
+                        return (
+                            <button
+                                key={p.hash}
+                                className={`add-sheet-row${active ? " active" : ""}`}
+                                onClick={() => select(p.hash)}
+                            >
+                                <div className="add-sheet-row-info">
+                                    <div className="add-sheet-row-title">
+                                        {p.name}
+                                        {defaultHash === p.hash && (
+                                            <span className="plugin-badge primary">默认</span>
+                                        )}
+                                    </div>
                                 </div>
-                            </div>
-                            {current === p.hash && (
-                                <span className="source-select-check">
-                                    <IconCheck size={17} />
-                                </span>
-                            )}
-                        </div>
-                    ))}
+                                {active && (
+                                    <span className="source-select-check">
+                                        <IconCheck size={17} />
+                                    </span>
+                                )}
+                            </button>
+                        );
+                    })}
                     {!plugins.length && (
                         <div className="source-select-empty">
                             还没有可用音源，先到「插件管理」安装插件

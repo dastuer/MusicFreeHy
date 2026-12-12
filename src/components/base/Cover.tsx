@@ -1,12 +1,18 @@
 import { useState } from "react";
+import { IconMusic } from "./Icons";
 
-/** 媒体封面：加载失败时显示占位音符；children 作为角标等浮层渲染 */
+/**
+ * 媒体封面：加载失败或无图时显示占位（默认音符，可通过 fallback 自定义）；
+ * children 用于角标/按钮等覆盖层。
+ */
 export default function Cover({
     src,
     size,
     className = "",
     radius,
     fallbackSize,
+    fallback,
+    eager = false,
     children,
 }: {
     src?: string;
@@ -14,6 +20,8 @@ export default function Cover({
     className?: string;
     radius?: number | string;
     fallbackSize?: number;
+    fallback?: React.ReactNode;
+    eager?: boolean;
     children?: React.ReactNode;
 }) {
     /* 记住的是「哪个地址失败了」，不是一个布尔：
@@ -34,25 +42,15 @@ export default function Cover({
             {!showFallback ? (
                 <img
                     src={src}
-                    loading="lazy"
+                    loading={eager ? undefined : "lazy"}
                     onError={() => setFailedSrc(src)}
                     alt=""
                     draggable={false}
                 />
+            ) : fallback !== undefined ? (
+                fallback
             ) : (
-                <svg
-                    width={fallbackSize ?? 24}
-                    height={fallbackSize ?? 24}
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.6"
-                    strokeLinecap="round"
-                >
-                    <circle cx="7" cy="18" r="3" />
-                    <circle cx="17" cy="16" r="3" />
-                    <path d="M10 18V7l10-2v11" />
-                </svg>
+                <IconMusic size={fallbackSize ?? 24} strokeWidth={1.6} />
             )}
             {children}
         </div>

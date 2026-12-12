@@ -45,7 +45,8 @@ function slimItem(item: IMusic.IMusicItem): IMusic.IMusicItem {
  * 歌单内存缓存：localStorage 只是持久化镜像。
  * getUserSheets 被高频调用（列表页逐首 isLikedMusic、各处读写），
  * 数百首歌时每次全量 JSON.parse 要几十 ms，是列表页卡顿的主因。
- * 注意：返回的是共享引用，调用方 mutate 后必须走 saveSheets 才会落盘。
+ * 所有写路径都以不可变副本传给 saveSheets，持久化成功后再更新内存缓存，
+ * 避免 localStorage 配额异常导致内存与磁盘分裂。
  */
 let sheetsCache: IUserSheet[] | null = null;
 
@@ -65,14 +66,22 @@ export function getUserSheets(): IUserSheet[] {
     return sheetsCache;
 }
 
-export function saveSheets(sheets: IUserSheet[]) {
-    sheetsCache = sheets;
+export function saveSheets(sheets: IUserSheet[]): boolean {
     const slimmed = sheets.map((sheet) => ({
         ...sheet,
         musicList: (sheet.musicList ?? []).map(slimItem),
     }));
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(slimmed));
+    try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(slimmed));
+    } catch (e) {
+        console.warn("[musicSheet] 持久化歌单失败", e);
+        // 使缓存失效，确保下次读取与磁盘保持一致
+        sheetsCache = null;
+        return false;
+    }
+    sheetsCache = slimmed;
     bumpSheetsVersion();
+    return true;
 }
 
 export function createSheet(title: string): IUserSheet {
@@ -82,9 +91,7 @@ export function createSheet(title: string): IUserSheet {
         createAt: Date.now(),
         musicList: [],
     };
-    const sheets = getUserSheets();
-    sheets.unshift(sheet);
-    saveSheets(sheets);
+    saveSheets([sheet, ...getUserSheets()]);
     return sheet;
 }
 
@@ -128,8 +135,12 @@ export function addMusicToSheetMany(
         toAdd.push(musicItem);
     }
     if (toAdd.length) {
-        sheet.musicList = [...toAdd, ...(sheet.musicList ?? [])];
-        saveSheets(sheets);
+        const nextSheets = sheets.map((it) =>
+            it.id === id ? { ...it, musicList: [...toAdd, ...(it.musicList ?? [])] } : it,
+        );
+        if (!saveSheets(nextSheets)) {
+            return { added: 0, skipped: musicItems.length };
+        }
         if (id === LIKES_SHEET_ID) {
             bumpLikesVersion();
         }
@@ -156,10 +167,15 @@ export function removeMusicFromSheetMany(
     }
     const removeKeys = new Set(musicItems.map(mediaKey));
     const before = (sheet.musicList ?? []).length;
-    sheet.musicList = (sheet.musicList ?? []).filter((it) => !removeKeys.has(mediaKey(it)));
-    const removed = before - sheet.musicList.length;
+    const filtered = (sheet.musicList ?? []).filter((it) => !removeKeys.has(mediaKey(it)));
+    const removed = before - filtered.length;
     if (removed) {
-        saveSheets(sheets);
+        const nextSheets = sheets.map((it) =>
+            it.id === id ? { ...it, musicList: filtered } : it,
+        );
+        if (!saveSheets(nextSheets)) {
+            return 0;
+        }
         if (id === LIKES_SHEET_ID) {
             bumpLikesVersion();
         }
@@ -173,11 +189,30 @@ export function removeMusicFromSheet(id: string, musicItem: IMusic.IMusicItem) {
 
 export function renameSheet(id: string, title: string) {
     const sheets = getUserSheets();
-    const sheet = sheets.find((it) => it.id === id);
-    if (sheet) {
-        sheet.title = title;
-        saveSheets(sheets);
+    if (!sheets.some((it) => it.id === id)) {
+        return;
     }
+    saveSheets(sheets.map((it) => (it.id === id ? { ...it, title } : it)));
+}
+
+/** 调整用户自建歌单顺序（不含钉在最前的「我喜欢的音乐」） */
+export function reorderUserSheets(fromIndex: number, toIndex: number): boolean {
+    const sheets = getUserSheets();
+    const likes = sheets.find((it) => it.id === LIKES_SHEET_ID);
+    const others = sheets.filter((it) => it.id !== LIKES_SHEET_ID);
+    if (
+        fromIndex === toIndex ||
+        fromIndex < 0 ||
+        fromIndex >= others.length ||
+        toIndex < 0 ||
+        toIndex >= others.length
+    ) {
+        return false;
+    }
+    const reordered = [...others];
+    const [moved] = reordered.splice(fromIndex, 1);
+    reordered.splice(toIndex, 0, moved);
+    return saveSheets(likes ? [likes, ...reordered] : reordered);
 }
 
 /** 「我喜欢的音乐」：固定 id 的特殊歌单 */
@@ -198,8 +233,9 @@ export function ensureLikesSheet(): IUserSheet {
         return likes;
     }
     if (likes.title !== LIKES_SHEET_TITLE) {
-        likes.title = LIKES_SHEET_TITLE;
-        saveSheets(sheets);
+        const updated = { ...likes, title: LIKES_SHEET_TITLE };
+        saveSheets(sheets.map((it) => (it.id === LIKES_SHEET_ID ? updated : it)));
+        return updated;
     }
     return likes;
 }
@@ -222,16 +258,23 @@ export function toggleLike(musicItem: IMusic.IMusicItem): boolean {
     ensureLikesSheet();
     const sheets = getUserSheets();
     const likes = sheets.find((it) => it.id === LIKES_SHEET_ID)!;
-    const idx = (likes.musicList ?? []).findIndex((it) => isSameMedia(it, musicItem));
+    const prevList = likes.musicList ?? [];
+    const idx = prevList.findIndex((it) => isSameMedia(it, musicItem));
     let liked: boolean;
+    let nextList: IMusic.IMusicItem[];
     if (idx >= 0) {
-        likes.musicList.splice(idx, 1);
+        nextList = prevList.filter((_, i) => i !== idx);
         liked = false;
     } else {
-        likes.musicList.unshift(musicItem);
+        nextList = [musicItem, ...prevList];
         liked = true;
     }
-    saveSheets(sheets);
+    const nextSheets = sheets.map((it) =>
+        it.id === LIKES_SHEET_ID ? { ...it, musicList: nextList } : it,
+    );
+    if (!saveSheets(nextSheets)) {
+        return idx >= 0;
+    }
     bumpLikesVersion();
     return liked;
 }

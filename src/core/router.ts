@@ -100,6 +100,10 @@ export function goBack(): boolean {
 
 export function switchTab(tab: TabId, opts: { skipSlide?: boolean } = {}) {
     pendingPush = false;
+    if (store.get(activeTabAtom) === tab) {
+        skipTabSlideOnce = false;
+        return;
+    }
     // 手势切换自带两页跟手滑动，登记跳过 App 层的点击切换滑动动画
     skipTabSlideOnce = !!opts.skipSlide;
     store.set(activeTabAtom, tab);

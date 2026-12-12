@@ -118,7 +118,6 @@ export const IconRepeatQueue = ({ size = 22, strokeWidth = 1.8 }: IIconProps) =>
         <path d="M20 6H7a4 4 0 0 0-4 4v1" />
         <path d="M7 21l-3-3 3-3" />
         <path d="M4 18h13a4 4 0 0 0 4-4v-1" />
-        <path d="M9.5 9.5l2-1v4" strokeWidth={strokeWidth - 0.4} />
     </svg>
 );
 
@@ -210,7 +209,6 @@ export const IconShuffle = ({ size = 22, strokeWidth = 1.8 }: IIconProps) => (
         <path d="M16 20h4v-4" />
         <path d="M13.5 13.5L20 20" />
         <path d="M4 4l3.5 3.5" />
-        <path d="M10.5 10.5L4 4" opacity="0" />
     </svg>
 );
 
@@ -431,64 +429,80 @@ export const IconEdit = ({ size = 22, strokeWidth = 1.8 }: IIconProps) => (
     </svg>
 );
 
-/** 播放中的声波动画小图标 */
-export const IconPlaying = ({ size = 16 }: IIconProps) => (
+/** 播放中的声波动画小图标（paused 时静止定格） */
+export const IconPlaying = ({ size = 16, paused = false }: IIconProps & { paused?: boolean }) => (
     <svg width={size} height={size} viewBox="0 0 16 16" fill="currentColor" className="icon-playing">
-        <rect x="1" y="6" width="2.4" height="4" rx="1">
-            <animate
-                attributeName="height"
-                values="4;8;4;10;4"
-                dur="1s"
-                repeatCount="indefinite"
-            />
-            <animate
-                attributeName="y"
-                values="6;4;6;3;6"
-                dur="1s"
-                repeatCount="indefinite"
-            />
+        <rect x="1" y="6" width="2.4" height="6" rx="1">
+            {!paused && (
+                <>
+                    <animate
+                        attributeName="height"
+                        values="4;8;4;10;4"
+                        dur="1s"
+                        repeatCount="indefinite"
+                    />
+                    <animate
+                        attributeName="y"
+                        values="8;6;8;5;8"
+                        dur="1s"
+                        repeatCount="indefinite"
+                    />
+                </>
+            )}
         </rect>
-        <rect x="5" y="4" width="2.4" height="8" rx="1">
-            <animate
-                attributeName="height"
-                values="8;4;10;5;8"
-                dur="0.9s"
-                repeatCount="indefinite"
-            />
-            <animate
-                attributeName="y"
-                values="4;6;3;5.5;4"
-                dur="0.9s"
-                repeatCount="indefinite"
-            />
+        <rect x="5" y="4" width="2.4" height="9" rx="1">
+            {!paused && (
+                <>
+                    <animate
+                        attributeName="height"
+                        values="8;4;10;5;8"
+                        dur="0.9s"
+                        repeatCount="indefinite"
+                    />
+                    <animate
+                        attributeName="y"
+                        values="5;8;4;7;5"
+                        dur="0.9s"
+                        repeatCount="indefinite"
+                    />
+                </>
+            )}
         </rect>
-        <rect x="9" y="6" width="2.4" height="4" rx="1">
-            <animate
-                attributeName="height"
-                values="5;9;4;8;5"
-                dur="1.1s"
-                repeatCount="indefinite"
-            />
-            <animate
-                attributeName="y"
-                values="5.5;3.5;6;4;5.5"
-                dur="1.1s"
-                repeatCount="indefinite"
-            />
+        <rect x="9" y="6" width="2.4" height="7" rx="1">
+            {!paused && (
+                <>
+                    <animate
+                        attributeName="height"
+                        values="5;9;4;8;5"
+                        dur="1.1s"
+                        repeatCount="indefinite"
+                    />
+                    <animate
+                        attributeName="y"
+                        values="7;4;8;5;7"
+                        dur="1.1s"
+                        repeatCount="indefinite"
+                    />
+                </>
+            )}
         </rect>
-        <rect x="13" y="5" width="2.4" height="6" rx="1">
-            <animate
-                attributeName="height"
-                values="6;3;9;4;6"
-                dur="1.05s"
-                repeatCount="indefinite"
-            />
-            <animate
-                attributeName="y"
-                values="5;6.5;3.5;6;5"
-                dur="1.05s"
-                repeatCount="indefinite"
-            />
+        <rect x="13" y="5" width="2.4" height="8" rx="1">
+            {!paused && (
+                <>
+                    <animate
+                        attributeName="height"
+                        values="6;3;9;4;6"
+                        dur="1.05s"
+                        repeatCount="indefinite"
+                    />
+                    <animate
+                        attributeName="y"
+                        values="6;9;4;8;6"
+                        dur="1.05s"
+                        repeatCount="indefinite"
+                    />
+                </>
+            )}
         </rect>
     </svg>
 );

@@ -31,8 +31,12 @@ export default function UpdateSheet() {
         state.manifest.minVersionCode > state.local.versionCode
     );
 
-    // 系统返回先收起面板（强制更新时返回键不消费，面板常驻）
-    useBackLayer(open && !force, "update-sheet", () => {
+    // 强制更新时拦截返回键并保持弹窗常驻，避免穿透回退底层页面或退出应用
+    useBackLayer(open, "update-sheet", () => {
+        if (force) {
+            showToast("重要更新，请下载安装后继续使用");
+            return false;
+        }
         void dismissUpdateSheet(isUpdateDownloading());
     });
 
@@ -49,7 +53,14 @@ export default function UpdateSheet() {
                 }
             }}
         >
-            <div className="update-panel" onClick={(e) => e.stopPropagation()}>
+            <div
+                className="update-panel"
+                role="dialog"
+                aria-modal="true"
+                aria-label="发现新版本"
+                onClick={(e) => e.stopPropagation()}
+            >
+                <div className="sheet-handle" />
                 <UpdateSheetBody state={state} force={force} />
             </div>
         </div>
@@ -197,11 +208,11 @@ function UpdateSheetBody({
                 {phase === "downloading" && (
                     <>
                         {!force && (
-                            <button className="pill" onClick={() => void dismissUpdateSheet(true)}>
+                            <button className="pill muted" onClick={() => void dismissUpdateSheet(true)}>
                                 稍后再说
                             </button>
                         )}
-                        <button className="pill primary" onClick={cancelDownload}>
+                        <button className="pill danger" onClick={cancelDownload}>
                             取消下载
                         </button>
                     </>

@@ -17,7 +17,7 @@ import {
 import { CSS } from "@dnd-kit/utilities";
 import { goBack } from "@/core/router";
 import { pluginHost, getPlugins, invalidatePluginCache, type SerializedPlugin } from "@/core/ipc";
-import { openPrompt, showToast } from "@/core/uiAtoms";
+import { openPrompt, openConfirm, showToast } from "@/core/uiAtoms";
 import { setDefaultPluginHash, getGlobalSource, setGlobalSource, useDefaultPluginHash, AUTO_SOURCE } from "@/core/mediaSource";
 import { useBackLayer } from "@/core/systemBack";
 import { IconBack, IconLink, IconFileCode, IconRefresh, IconTrash, IconCheck, IconClose, IconDragHandle } from "@/components/base/Icons";
@@ -55,6 +55,7 @@ function PluginDetailSheet({ plugin, onClose }: { plugin: SerializedPlugin | nul
     return (
         <div className="sheet-mask" onClick={onClose}>
             <div className="add-sheet-panel plugin-detail-panel" onClick={(e) => e.stopPropagation()}>
+                <div className="sheet-handle" />
                 <div className="plugin-detail-head">
                     <div className="plugin-detail-title">
                         {plugin.name}
@@ -63,7 +64,7 @@ function PluginDetailSheet({ plugin, onClose }: { plugin: SerializedPlugin | nul
                             {plugin.state === "Mounted" ? "已挂载" : plugin.errorReason ?? "错误"}
                         </span>
                     </div>
-                    <button className="icon-btn" onClick={onClose}>
+                    <button className="icon-btn" aria-label="关闭" onClick={onClose}>
                         <IconClose size={20} />
                     </button>
                 </div>
@@ -228,11 +229,7 @@ function SortablePluginCard({
                             {isDefault ? <IconCheck size={13} /> : null}
                             {isDefault ? "取消默认" : "设为默认"}
                         </button>
-                        <button
-                            className="pill"
-                            style={{ color: "var(--primary-color)" }}
-                            onClick={onUninstall}
-                        >
+                        <button className="pill danger" onClick={onUninstall}>
                             <IconTrash size={13} />
                             卸载
                         </button>
@@ -266,6 +263,7 @@ function SortablePluginCard({
 
 export default function PluginManagePage() {
     const [plugins, setPlugins] = useState<SerializedPlugin[]>([]);
+    const [loading, setLoading] = useState(true);
     const [url, setUrl] = useState("");
     const [expanded, setExpanded] = useState<string | null>(null);
     const [detail, setDetail] = useState<SerializedPlugin | null>(null);
@@ -279,17 +277,21 @@ export default function PluginManagePage() {
     );
 
     const refresh = async () => {
-        invalidatePluginCache();
-        const list = await getPlugins(true);
-        setPlugins([...list].sort((a, b) => a.order - b.order));
+        try {
+            invalidatePluginCache();
+            const list = await getPlugins(true);
+            setPlugins([...list].sort((a, b) => a.order - b.order));
+        } finally {
+            setLoading(false);
+        }
     };
 
     useEffect(() => {
         refresh();
     }, []);
 
-    const installFromUrl = async () => {
-        const trimmed = url.trim();
+    const installFromUrl = async (targetUrl?: string) => {
+        const trimmed = (targetUrl ?? url).trim();
         if (!trimmed) {
             showToast("请输入插件链接");
             return;
@@ -378,60 +380,78 @@ export default function PluginManagePage() {
         refresh();
     };
 
-    const uninstallPlugin = async (p: SerializedPlugin, isDefault: boolean) => {
-        await pluginHost.uninstallPlugin(p.hash);
-        // 卸载的是默认音源 / 当前全局音源时同步清理
-        if (getGlobalSource() === p.hash) {
-            setGlobalSource(AUTO_SOURCE);
-        }
-        if (isDefault) {
-            setDefaultPluginHash(null);
-        }
-        showToast(`已卸载「${p.name}」`);
-        refresh();
+    const uninstallPlugin = (p: SerializedPlugin, isDefault: boolean) => {
+        openConfirm({
+            title: "卸载插件",
+            message: `确定卸载「${p.name}」吗？`,
+            confirmText: "卸载",
+            danger: true,
+            onConfirm: async () => {
+                await pluginHost.uninstallPlugin(p.hash);
+                // 卸载的是默认音源 / 当前全局音源时同步清理
+                if (getGlobalSource() === p.hash) {
+                    setGlobalSource(AUTO_SOURCE);
+                }
+                if (isDefault) {
+                    setDefaultPluginHash(null);
+                }
+                showToast(`已卸载「${p.name}」`);
+                refresh();
+            },
+        });
     };
 
     return (
         <div className="page">
             <div className="sub-header">
-                <button className="icon-btn" onClick={() => goBack()}>
+                <button className="icon-btn" aria-label="返回" onClick={() => goBack()}>
                     <IconBack size={22} />
                 </button>
                 <span className="sub-header-title">插件管理</span>
-                <button
-                    className="icon-btn"
-                    onClick={() => {
-                        const link =
-                            "https://github.com/maotoumao/MusicFreePlugins";
-                        openPrompt({
-                            title: "安装插件",
-                            placeholder: `例如粘贴 ${link.slice(8, 40)}…`,
-                            confirmText: "安装",
-                            onConfirm: (value) => {
-                                if (value.trim()) {
-                                    setUrl(value.trim());
-                                    setTimeout(() => installFromUrl(), 0);
-                                }
-                            },
-                        });
-                    }}
-                >
-                    <IconLink size={20} />
-                </button>
+                <div className="sub-header-actions">
+                    <button
+                        className="icon-btn"
+                        aria-label="通过链接安装插件"
+                        onClick={() => {
+                            const link = "https://github.com/maotoumao/MusicFreePlugins";
+                            openPrompt({
+                                title: "安装插件",
+                                placeholder: `例如粘贴 ${link.slice(8, 40)}…`,
+                                confirmText: "安装",
+                                onConfirm: (value) => {
+                                    const trimmed = value.trim();
+                                    if (trimmed) {
+                                        setUrl(trimmed);
+                                        void installFromUrl(trimmed);
+                                    }
+                                },
+                            });
+                        }}
+                    >
+                        <IconLink size={20} />
+                    </button>
+                </div>
             </div>
 
             <div className="plugin-install-row">
                 <input
-                    className="settings-input"
-                    style={{ flex: 1, width: "auto" }}
+                    className="settings-input flex"
+                    type="url"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
                     placeholder="粘贴插件 .js 链接"
                     value={url}
                     onChange={(e) => setUrl(e.target.value)}
                 />
-                <button className="settings-btn primary" onClick={installFromUrl}>
+                <button className="settings-btn primary" onClick={() => void installFromUrl()}>
                     安装
                 </button>
-                <button className="settings-btn" onClick={() => fileRef.current?.click()}>
+                <button
+                    className="settings-btn"
+                    aria-label="从本地文件安装"
+                    onClick={() => fileRef.current?.click()}
+                >
                     <IconFileCode size={15} />
                 </button>
                 <input
@@ -448,7 +468,7 @@ export default function PluginManagePage() {
                     }}
                 />
             </div>
-            <div className="settings-tip" style={{ paddingTop: 4 }}>
+            <div className="settings-tip">
                 支持标准 MusicFree 音源插件（.js）或插件订阅集（.json）。安装后与桌面端互通。
                 <br />
                 按住左侧手柄可拖拽调整插件顺序（顺序即搜索 / 播放的尝试优先级）。
@@ -475,13 +495,13 @@ export default function PluginManagePage() {
                             onDetail={() => setDetail(p)}
                             onUpdate={() => void updatePlugin(p)}
                             onToggleDefault={() => void toggleDefault(p, defaultHash === p.hash)}
-                            onUninstall={() => void uninstallPlugin(p, defaultHash === p.hash)}
+                            onUninstall={() => uninstallPlugin(p, defaultHash === p.hash)}
                         />
                     ))}
                 </SortableContext>
             </DndContext>
 
-            {!plugins.length && (
+            {!loading && !plugins.length && (
                 <div className="empty-tip">
                     还没有安装插件
                     <br />

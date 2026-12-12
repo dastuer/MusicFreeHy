@@ -1022,37 +1022,13 @@ public class MediaPlaybackService extends MediaSessionService {
             if (mediaItems.isEmpty()) {
                 return;
             }
-            applyOrderMode(shuffle, mode);
-
             String current = currentMediaId == null ? "" : currentMediaId;
             String nativeCurrent = currentMediaId();
             // 幂等 guard：JS 的 playing/对账路径会重复推送完全相同的队列，
-            // setMediaItems 即使内容不变也会 reset 播放器（pause→playing 拉锯，
-            // 前台有 JS 存活时复现、后台冻结时自愈）。列表一致时只做增量替换。
+            // 列表一致时只做元数据/非当前曲地址的增量同步。
             if (isSamePlaylist(mediaItems)) {
-                int currentIndex = player.getCurrentMediaItemIndex();
-                for (int i = 0; i < mediaItems.size() && i < player.getMediaItemCount(); i++) {
-                    MediaItem cur = player.getMediaItemAt(i);
-                    MediaItem next = mediaItems.get(i);
-                    String curUri = cur != null && cur.localConfiguration != null
-                        && cur.localConfiguration.uri != null
-                        ? cur.localConfiguration.uri.toString() : "";
-                    String nextUri = next.localConfiguration != null
-                        && next.localConfiguration.uri != null
-                        ? next.localConfiguration.uri.toString() : "";
-                    boolean uriChanged = !curUri.equals(nextUri);
-                    if (i == currentIndex && uriChanged) {
-                        // 正在播的条目不能换地址：replaceMediaItem 会把它的数据源
-                        // 换掉、缓冲区作废，播放中表现为从头重解析/重播。
-                        // 只改元数据（封面/标题）的替换 Media3 会走 canUpdateMediaItem
-                        // 就地更新，不重建数据源，所以那种替换放行——本地音乐匹配到
-                        // 封面后，系统媒体卡片就是靠它换图的。
-                        continue;
-                    }
-                    if (uriChanged || !sameMediaMetadata(cur, next)) {
-                        player.replaceMediaItem(i, next);
-                    }
-                }
+                syncMetadataAndNonCurrentUris(mediaItems);
+                applyOrderMode(shuffle, mode, false);
                 // **setQueue 只是队列刷新，不是"换在这首播"的指令**：播放器已有
                 // 有效的当前条目时，以它为准，绝不因为 JS 传了另一个 currentMediaId
                 // 就 seek 过去。JS 长时间后台被冻结后并不知播放器已经自行续播到
@@ -1076,7 +1052,15 @@ public class MediaPlaybackService extends MediaSessionService {
             } else if (!current.isEmpty() && containsMediaId(mediaItems, current)) {
                 anchor = current;
             }
-            int existingIndex = indexOfMediaId(nativeCurrent);
+            int curIdx = player.getCurrentMediaItemIndex();
+            int existingIndex = -1;
+            if (curIdx >= 0 && curIdx < player.getMediaItemCount()) {
+                MediaItem liveItem = player.getMediaItemAt(curIdx);
+                if (liveItem != null && !nativeCurrent.isEmpty()
+                    && nativeCurrent.equals(liveItem.mediaId)) {
+                    existingIndex = curIdx;
+                }
+            }
             int target = 0;
             if (!anchor.isEmpty()) {
                 for (int i = 0; i < mediaItems.size(); i++) {
@@ -1090,16 +1074,41 @@ public class MediaPlaybackService extends MediaSessionService {
                 && anchor.equals(nativeCurrent)
                 && player.getPlaybackState() != Player.STATE_IDLE;
             if (keepPlaying) {
-                // 当前曲没变：把新列表定位到该曲在**新列表**中的位置（target），
-                // 保留播放位置与播放意图。注意不能用 existingIndex——它是旧播放器
-                // 列表里的下标（如 loadTrack 后的单条列表里恒为 0），用它会跳回第一首。
-                long pos = player.getCurrentPosition();
-                boolean wasPlaying = player.getPlayWhenReady();
-                player.setMediaItems(mediaItems, target, pos);
-                player.setPlayWhenReady(wasPlaying);
+                // 当前曲没变：绝不调用 setMediaItems（它会销毁正在播的 MediaSource
+                // 与已缓冲数据，引发暂停/卡顿甚至重载失败）。
+                // 优先走单条 moveMediaItem（拖拽排序零损耗、连预载下一首缓冲也保留）；
+                // 其余增删场景保留 existingIndex 这条不动，仅增删它前后的条目，
+                // 让正在播的 MediaPeriod 全程存活、无缝续播。
+                if (!tryApplySingleMove(mediaItems)) {
+                    int curCount = player.getMediaItemCount();
+                    if (existingIndex + 1 < curCount) {
+                        player.removeMediaItems(existingIndex + 1, curCount);
+                    }
+                    if (existingIndex > 0) {
+                        player.removeMediaItems(0, existingIndex);
+                    }
+                    if (target > 0) {
+                        player.addMediaItems(0, new ArrayList<>(mediaItems.subList(0, target)));
+                    }
+                    if (target + 1 < mediaItems.size()) {
+                        player.addMediaItems(
+                            new ArrayList<>(mediaItems.subList(target + 1, mediaItems.size())));
+                    }
+                    MediaItem liveCur = player.getMediaItemAt(target);
+                    MediaItem desiredCur = mediaItems.get(target);
+                    if (liveCur != null && !sameMediaMetadata(liveCur, desiredCur)) {
+                        player.replaceMediaItem(
+                            target,
+                            liveCur.buildUpon()
+                                .setMediaMetadata(desiredCur.mediaMetadata)
+                                .build());
+                    }
+                }
+                applyOrderMode(shuffle, mode, false);
             } else {
                 boolean wasPlaying = player.getPlayWhenReady();
                 player.setMediaItems(mediaItems, target, 0L);
+                applyOrderMode(shuffle, mode, true);
                 player.prepare();
                 // 只延续原有的播放意图：队列换血不替用户开播（旧实现在 current
                 // 非空时强制 true，回前台拿陈旧 current 推队列就会"自动播放"）
@@ -1155,9 +1164,19 @@ public class MediaPlaybackService extends MediaSessionService {
             resolvedSrcByMediaId.put(mediaId, src);
             failedSrcByMediaId.remove(mediaId);
             recordResolved(mediaId, src);
+            int currentIndex = player.getCurrentMediaItemIndex();
             for (int i = 0; i < player.getMediaItemCount(); i++) {
                 MediaItem it = player.getMediaItemAt(i);
                 if (it != null && mediaId.equals(it.mediaId)) {
+                    if (i == currentIndex && player.getPlaybackState() != Player.STATE_IDLE) {
+                        String curUri = it.localConfiguration != null
+                            && it.localConfiguration.uri != null
+                            ? it.localConfiguration.uri.toString() : "";
+                        // 正在播的条目若已有真实地址，不替换以免打断播放；占位地址才就地补源
+                        if (!curUri.isEmpty() && !isPlaceholderUri(curUri)) {
+                            break;
+                        }
+                    }
                     player.replaceMediaItem(i,
                         it.buildUpon().setUri(normalizeSrc(src)).build());
                     break;
@@ -1409,10 +1428,14 @@ public class MediaPlaybackService extends MediaSessionService {
      * ShuffleOrder 实现，与之正交的是 repeat 模式本身。
      */
     void setPlaybackOrder(boolean shuffle, String mode) {
-        runOnMain(() -> applyOrderMode(shuffle, mode));
+        runOnMain(() -> applyOrderMode(shuffle, mode, true));
     }
 
     private void applyOrderMode(boolean shuffle, String mode) {
+        applyOrderMode(shuffle, mode, true);
+    }
+
+    private void applyOrderMode(boolean shuffle, String mode, boolean resetShuffleOrder) {
         if (player == null) {
             return;
         }
@@ -1426,13 +1449,19 @@ public class MediaPlaybackService extends MediaSessionService {
         } else {
             repeat = Player.REPEAT_MODE_OFF;
         }
-        player.setRepeatMode(repeat);
-        // shuffle=false 时给出确定性的顺序（用 null 恢复列表原序）
+        if (player.getRepeatMode() != repeat) {
+            player.setRepeatMode(repeat);
+        }
+        // shuffle=true 且显式切换/整队替换时才重建随机序；原地增删/挪位保留既有随机序
         if (shuffle) {
-            player.setShuffleOrder(new ShuffleOrder.DefaultShuffleOrder(
-                Math.max(player.getMediaItemCount(), 0), System.nanoTime()));
-            player.setShuffleModeEnabled(true);
-        } else {
+            if (resetShuffleOrder || !player.getShuffleModeEnabled()) {
+                player.setShuffleOrder(new ShuffleOrder.DefaultShuffleOrder(
+                    Math.max(player.getMediaItemCount(), 0), System.nanoTime()));
+            }
+            if (!player.getShuffleModeEnabled()) {
+                player.setShuffleModeEnabled(true);
+            }
+        } else if (player.getShuffleModeEnabled()) {
             player.setShuffleModeEnabled(false);
         }
     }
@@ -1768,6 +1797,126 @@ public class MediaPlaybackService extends MediaSessionService {
             }
         }
         return true;
+    }
+
+    /** 播放器下标 i 处的 mediaId（越界/空返回空串） */
+    private String mediaIdAt(int index) {
+        if (player == null || index < 0 || index >= player.getMediaItemCount()) {
+            return "";
+        }
+        MediaItem it = player.getMediaItemAt(index);
+        return it == null || it.mediaId == null ? "" : it.mediaId;
+    }
+
+    /** 是否惰性解析占位 URI（mfhy://...） */
+    private static boolean isPlaceholderUri(String uri) {
+        return uri != null && uri.startsWith(LazyAudioDataSource.SCHEME + "://");
+    }
+
+    /**
+     * 列表顺序与播放器一致时的增量同步：
+     *  - 正在播的条目只更新元数据、绝不改 URI（Media3 走 canUpdateMediaItem 原地更新，不断流）；
+     *  - 其他条目只在收到非占位真实地址时升级 URI，绝不把已解析/已缓冲地址退回 mfhy:// 占位。
+     */
+    private void syncMetadataAndNonCurrentUris(java.util.List<MediaItem> targetItems) {
+        if (player == null || targetItems == null) {
+            return;
+        }
+        int currentIndex = player.getCurrentMediaItemIndex();
+        int count = Math.min(targetItems.size(), player.getMediaItemCount());
+        for (int i = 0; i < count; i++) {
+            MediaItem cur = player.getMediaItemAt(i);
+            MediaItem next = targetItems.get(i);
+            if (cur == null || next == null) {
+                continue;
+            }
+            String curUri = cur.localConfiguration != null
+                && cur.localConfiguration.uri != null
+                ? cur.localConfiguration.uri.toString() : "";
+            String nextUri = next.localConfiguration != null
+                && next.localConfiguration.uri != null
+                ? next.localConfiguration.uri.toString() : "";
+            boolean metaChanged = !sameMediaMetadata(cur, next);
+            if (i == currentIndex) {
+                if (metaChanged) {
+                    player.replaceMediaItem(
+                        i,
+                        cur.buildUpon()
+                            .setMediaMetadata(next.mediaMetadata)
+                            .build());
+                }
+                continue;
+            }
+            boolean shouldUpgradeUri = !nextUri.isEmpty()
+                && !isPlaceholderUri(nextUri)
+                && !curUri.equals(nextUri);
+            if (shouldUpgradeUri) {
+                player.replaceMediaItem(i, next);
+            } else if (metaChanged) {
+                player.replaceMediaItem(
+                    i,
+                    cur.buildUpon()
+                        .setMediaMetadata(next.mediaMetadata)
+                        .build());
+            }
+        }
+    }
+
+    /**
+     * 判断新列表是否只是旧列表移动了单条曲目（拖拽排序的典型形态）。
+     * 命中时直接用 ExoPlayer.moveMediaItem 原地挪位：不拆数据源、不丢已缓冲的
+     * 当前曲与预载下一曲，播放与出声零中断。
+     */
+    private boolean tryApplySingleMove(java.util.List<MediaItem> targetItems) {
+        if (player == null || targetItems == null) {
+            return false;
+        }
+        int n = player.getMediaItemCount();
+        if (n != targetItems.size() || n < 2) {
+            return false;
+        }
+        int lo = 0;
+        while (lo < n && mediaIdAt(lo).equals(targetItems.get(lo).mediaId)) {
+            lo++;
+        }
+        if (lo >= n) {
+            return false;
+        }
+        int hi = n - 1;
+        while (hi > lo && mediaIdAt(hi).equals(targetItems.get(hi).mediaId)) {
+            hi--;
+        }
+        // 情况 A：旧列表 lo 处的条目向下移到了 hi
+        boolean movedDown = mediaIdAt(lo).equals(targetItems.get(hi).mediaId);
+        if (movedDown) {
+            for (int k = lo; k < hi; k++) {
+                if (!mediaIdAt(k + 1).equals(targetItems.get(k).mediaId)) {
+                    movedDown = false;
+                    break;
+                }
+            }
+        }
+        if (movedDown) {
+            player.moveMediaItem(lo, hi);
+            syncMetadataAndNonCurrentUris(targetItems);
+            return true;
+        }
+        // 情况 B：旧列表 hi 处的条目向上移到了 lo
+        boolean movedUp = mediaIdAt(hi).equals(targetItems.get(lo).mediaId);
+        if (movedUp) {
+            for (int k = lo; k < hi; k++) {
+                if (!mediaIdAt(k).equals(targetItems.get(k + 1).mediaId)) {
+                    movedUp = false;
+                    break;
+                }
+            }
+        }
+        if (movedUp) {
+            player.moveMediaItem(hi, lo);
+            syncMetadataAndNonCurrentUris(targetItems);
+            return true;
+        }
+        return false;
     }
 
     /** 占位 URI：惰性解析的触发标记（ExoPlayer 预缓冲到它才去要真实直链） */

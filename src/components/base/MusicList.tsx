@@ -172,8 +172,8 @@ const MusicListRow = memo(function MusicListRow({
                     </span>
                 ) : isCurrent && musicState === "loading" ? (
                     <Spinner size={14} strokeWidth={2.2} />
-                ) : isCurrent && musicState === "playing" ? (
-                    <IconPlaying size={16} />
+                ) : isCurrent ? (
+                    <IconPlaying size={15} paused={musicState !== "playing"} />
                 ) : showIndex ? (
                     <span className="row-num">{index + 1 + indexOffset}</span>
                 ) : null}

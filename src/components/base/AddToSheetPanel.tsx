@@ -24,7 +24,6 @@ export default function AddToSheetPanel() {
     const sheetsVersion = useAtomValue(sheetsVersionAtom);
     const [sheets, setSheets] = useState<IUserSheet[]>([]);
 
-    // 系统返回先收起面板
     useBackLayer(!!state, "add-to-sheet", closeAddToSheet);
 
     useEffect(() => {
@@ -38,7 +37,7 @@ export default function AddToSheetPanel() {
         return null;
     }
 
-    const addTo = async (sheetId: string, title: string) => {
+    const addTo = (sheetId: string, title: string) => {
         const { added, skipped } = addMusicToSheetMany(sheetId, state.musicItems);
         closeAddToSheet();
         showToast(
@@ -50,42 +49,51 @@ export default function AddToSheetPanel() {
 
     return (
         <div className="sheet-mask" onClick={() => closeAddToSheet()}>
-            <div className="add-sheet-panel" onClick={(e) => e.stopPropagation()}>
+            <div
+                className="add-sheet-panel"
+                role="dialog"
+                aria-modal="true"
+                aria-label="添加到歌单"
+                onClick={(e) => e.stopPropagation()}
+            >
+                <div className="sheet-handle" />
                 <div className="add-sheet-header">添加到歌单</div>
-                <div className="add-sheet-list">
+                <div className="add-sheet-list has-footer">
                     {sheets.map((sheet) => (
-                        <div
+                        <button
                             key={sheet.id}
                             className="add-sheet-row"
                             onClick={() => addTo(sheet.id, sheet.title)}
                         >
-                            <Cover src={sheet.musicList[0]?.artwork} size={40} radius={6} />
+                            <Cover src={sheet.musicList[0]?.artwork} size={42} radius={8} />
                             <div className="add-sheet-row-info">
                                 <div className="add-sheet-row-title">{sheet.title}</div>
                                 <div className="add-sheet-row-sub">
                                     {sheet.musicList.length} 首
                                 </div>
                             </div>
-                        </div>
+                        </button>
                     ))}
                 </div>
-                <button
-                    className="add-sheet-new"
-                    onClick={() => {
-                        openPrompt({
-                            title: "新建歌单",
-                            placeholder: "歌单标题",
-                            confirmText: "创建",
-                            onConfirm: (title) => {
-                                const sheet = createSheet(title.trim() || "新建歌单");
-                                addTo(sheet.id, sheet.title);
-                            },
-                        });
-                    }}
-                >
-                    <IconPlus size={18} />
-                    <span>新建歌单</span>
-                </button>
+                <div className="add-sheet-footer">
+                    <button
+                        className="add-sheet-new"
+                        onClick={() => {
+                            openPrompt({
+                                title: "新建歌单",
+                                placeholder: "歌单标题",
+                                confirmText: "创建",
+                                onConfirm: (title) => {
+                                    const sheet = createSheet(title.trim() || "新建歌单");
+                                    addTo(sheet.id, sheet.title);
+                                },
+                            });
+                        }}
+                    >
+                        <IconPlus size={18} />
+                        <span>新建歌单</span>
+                    </button>
+                </div>
             </div>
         </div>
     );

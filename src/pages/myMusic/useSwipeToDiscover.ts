@@ -64,6 +64,24 @@ export function useSwipeToDiscover(onSwipe: () => void, enabled = true) {
         let mousePressed = false;
         let lastTouchAt = 0;
         let finishing = false; // 松手补完/回弹动画进行中，忽略新手势
+        let bounceTimer: number | null = null;
+        let commitTimer: number | null = null;
+        let suppressTimer: number | null = null;
+
+        const clearTimers = () => {
+            if (bounceTimer !== null) {
+                window.clearTimeout(bounceTimer);
+                bounceTimer = null;
+            }
+            if (commitTimer !== null) {
+                window.clearTimeout(commitTimer);
+                commitTimer = null;
+            }
+            if (suppressTimer !== null) {
+                window.clearTimeout(suppressTimer);
+                suppressTimer = null;
+            }
+        };
 
         /** 两页按当前位移跟手；keep 为发现页缓存，从左侧一屏之外滑入 */
         const place = (dx: number) => {
@@ -120,11 +138,13 @@ export function useSwipeToDiscover(onSwipe: () => void, enabled = true) {
 
         /** 原地回弹：两页滑回原位后把发现页重新藏起 */
         const bounceBack = () => {
+            clearTimers();
             area.style.transition = "transform 0.2s ease-out";
             keep.style.transition = "transform 0.2s ease-out";
             area.style.transform = "translateX(0)";
             keep.style.transform = `translateX(${-g.paneW}px)`;
-            window.setTimeout(() => {
+            bounceTimer = window.setTimeout(() => {
+                bounceTimer = null;
                 keep.style.display = "none";
                 clearKeep();
                 area.style.transition = "none";
@@ -146,7 +166,11 @@ export function useSwipeToDiscover(onSwipe: () => void, enabled = true) {
             // 鼠标拖动松手后吃掉随之而来的 click，避免误触歌单行；触摸端浏览器已抑制
             g.suppressClick = byMouse;
             if (byMouse) {
-                window.setTimeout(() => {
+                if (suppressTimer !== null) {
+                    window.clearTimeout(suppressTimer);
+                }
+                suppressTimer = window.setTimeout(() => {
+                    suppressTimer = null;
                     g.suppressClick = false;
                 }, 350);
             }
@@ -162,11 +186,13 @@ export function useSwipeToDiscover(onSwipe: () => void, enabled = true) {
             finishing = true;
             if (velocity >= FLICK_VELOCITY || movedRight >= SNAP_RATIO) {
                 // 补完：两页滑到交接位（我的完全移出、发现归位）后再切，内容无缝
+                clearTimers();
                 area.style.transition = `transform ${COMMIT_MS}ms ease-out`;
                 keep.style.transition = `transform ${COMMIT_MS}ms ease-out`;
                 area.style.transform = `translateX(${g.paneW}px)`;
                 keep.style.transform = "translateX(0)";
-                window.setTimeout(() => {
+                commitTimer = window.setTimeout(() => {
+                    commitTimer = null;
                     onSwipeRef.current(); // switchTab("discover")：缓存页转正
                     area.style.transition = "none";
                     area.style.transform = "";
@@ -246,6 +272,7 @@ export function useSwipeToDiscover(onSwipe: () => void, enabled = true) {
             // 系统打断：按未达标处理
             if (g.active) {
                 g.active = false;
+                finishing = true;
                 bounceBack();
             }
         };
@@ -303,6 +330,7 @@ export function useSwipeToDiscover(onSwipe: () => void, enabled = true) {
         swap.addEventListener("mouseleave", onMouseEnd, capture);
         swap.addEventListener("click", onClickCapture, true);
         return () => {
+            clearTimers();
             swap.removeEventListener("touchstart", onTouchStart);
             swap.removeEventListener("touchmove", onTouchMove, capture);
             swap.removeEventListener("touchend", onTouchEnd, capture);

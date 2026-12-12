@@ -153,6 +153,8 @@ function normalizeSettings(
         return { ...DEFAULT_AUDIO_EFFECT, eqs: [...DEFAULT_AUDIO_EFFECT.eqs] };
     }
     const eqs = Array.isArray(raw.eqs) ? raw.eqs : [];
+    const clampTone = (v: unknown) =>
+        Number.isFinite(v) ? clamp(Number(v), TONE_RANGE.min, TONE_RANGE.max) : 0;
     const clampSurround = (v: unknown) =>
         Number.isFinite(v) ? clamp(Number(v), SURROUND_RANGE.min, SURROUND_RANGE.max) : 0;
     const rawUser = (raw as any).userPreset;
@@ -164,8 +166,8 @@ function normalizeSettings(
                           ? clamp(Number(rawUser.eqs[i]), EQ_GAIN_RANGE.min, EQ_GAIN_RANGE.max)
                           : 0,
                   ),
-                  bass: clampSurround(rawUser.bass),
-                  treble: clampSurround(rawUser.treble),
+                  bass: clampTone(rawUser.bass),
+                  treble: clampTone(rawUser.treble),
                   surroundDepth: clampSurround(rawUser.surroundDepth),
                   surroundStrength: clampSurround(rawUser.surroundStrength),
               }
@@ -179,12 +181,8 @@ function normalizeSettings(
                 ? clamp(Number(eqs[i]), EQ_GAIN_RANGE.min, EQ_GAIN_RANGE.max)
                 : 0,
         ),
-        bass: Number.isFinite(raw.bass)
-            ? clamp(Number(raw.bass), TONE_RANGE.min, TONE_RANGE.max)
-            : 0,
-        treble: Number.isFinite(raw.treble)
-            ? clamp(Number(raw.treble), TONE_RANGE.min, TONE_RANGE.max)
-            : 0,
+        bass: clampTone(raw.bass),
+        treble: clampTone(raw.treble),
         surroundDepth: clampSurround(raw.surroundDepth),
         surroundStrength: clampSurround(raw.surroundStrength),
         reverb:
@@ -388,6 +386,15 @@ export function resetEqualizer() {
 
 // ---------- 时机钩子 ----------
 
+/** 从 localStorage 重载音效设置并下发原生（备份恢复后调用） */
+export function reloadAudioEffectFromStorage() {
+    const normalized = normalizeSettings(getConfig(STORAGE_KEY, null));
+    store.set(audioEffectAtom, normalized);
+    pushToNative();
+}
+
+let audioEffectSyncBound = false;
+
 /**
  * 播放后端就绪（原生服务起来）时同步一次：冷启动、服务被系统回收后重启，
  * 原生效果器都要按最新参数恢复。
@@ -397,6 +404,10 @@ export function resetEqualizer() {
  * 一次桥调用开销极小（JSON 全量幂等）。
  */
 export function setupAudioEffectSync() {
+    if (audioEffectSyncBound) {
+        return;
+    }
+    audioEffectSyncBound = true;
     TrackPlayerSingleton.on(TrackPlayerEvents.NativeBackendReady, () => {
         syncAudioEffectToNative();
     });

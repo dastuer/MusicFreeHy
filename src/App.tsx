@@ -8,8 +8,7 @@ import {
     consumeTabSlideSkip,
     type TabId,
 } from "@/core/router";
-import { sourceSelectOpenAtom } from "@/core/uiAtoms";
-import { TrackPlayerSingleton, TrackPlayerEvents } from "@/core/trackPlayer";
+import { TrackPlayerSingleton, TrackPlayerEvents, useCurrentMusic } from "@/core/trackPlayer";
 import type { IPlayFailurePayload } from "@/core/trackPlayer";
 import { pluginHost } from "@/core/ipc";
 import { initNativePluginRuntime } from "@/core/nativePluginRuntime";
@@ -20,7 +19,7 @@ import { resumeSavedMatchTask, getLocalMusicCount } from "@/core/localMusic";
 import { silentCheckForUpdate } from "@/core/appUpdate";
 import { isNative } from "@/core/native";
 import { setupAudioEffectSync } from "@/core/audioEffect";
-import { showToast } from "@/core/uiAtoms";
+import { multiSelectCountAtom, showToast } from "@/core/uiAtoms";
 import TabBar from "@/components/layout/TabBar";
 import AppDrawer from "@/components/layout/AppDrawer";
 import MiniPlayer from "@/components/layout/MiniPlayer";
@@ -116,7 +115,6 @@ export default function App() {
     const route = useCurrentRoute();
     const isTabRoot = useIsTabRoot();
     const activeTab = useActiveTab();
-    const sourceSelectOpen = useAtomValue(sourceSelectOpenAtom);
     const swapRef = useRef<HTMLDivElement | null>(null);
 
     // 底部 Tab 点击的两页滑动切换：提交后、绘制前布置初始位移（无闪帧）。
@@ -124,18 +122,31 @@ export default function App() {
     // 卸载，home 从左侧单页滑入。手势切换自带跟手滑动，经 skipSlide 登记跳过。
     const prevTabRef = useRef<TabId>(activeTab);
     const prevPathRef = useRef(route.path);
-    const tabAnimCleanupRef = useRef<(() => void) | null>(null);
+    const tabAnimCleanupRef = useRef<((targetPath: string) => void) | null>(null);
+    const tabAnimTimerRef = useRef<number | null>(null);
     useLayoutEffect(() => {
         const prevTab = prevTabRef.current;
         const prevPath = prevPathRef.current;
         prevTabRef.current = activeTab;
         prevPathRef.current = route.path;
+        // 只要路由变化，先收尾旧的过渡动画；按当前实际 route.path 决定 home 是否隐藏，
+        // 避免快速来回切换「发现 ⇄ 我的」时旧清理回调反手把刚显形的 home 再次 display:none
+        if (prevPath !== route.path || prevTab !== activeTab) {
+            if (tabAnimTimerRef.current !== null) {
+                window.clearTimeout(tabAnimTimerRef.current);
+                tabAnimTimerRef.current = null;
+            }
+            tabAnimCleanupRef.current?.(route.path);
+            tabAnimCleanupRef.current = null;
+        }
+        const swap = swapRef.current;
+        const keep = swap?.querySelector<HTMLElement>(":scope > .page-keepalive");
+        if (keep && route.path === "home") {
+            keep.style.display = "";
+        }
         if (prevTab === activeTab) {
             return;
         }
-        // 连点时立刻收尾上一次动画，防止旧清理定时器踩掉新动画
-        tabAnimCleanupRef.current?.();
-        tabAnimCleanupRef.current = null;
         if (consumeTabSlideSkip()) {
             return;
         }
@@ -143,8 +154,6 @@ export default function App() {
         if (prevPath !== TAB_ROOT[prevTab] || route.path !== TAB_ROOT[activeTab]) {
             return;
         }
-        const swap = swapRef.current;
-        const keep = swap?.querySelector<HTMLElement>(":scope > .page-keepalive");
         if (!swap || !keep) {
             return;
         }
@@ -156,52 +165,66 @@ export default function App() {
             if (!layer) {
                 return;
             }
-            // React 刚把 home 置为 display:none，动画期间临时显形并滑出
             keep.style.display = "";
             keep.style.transition = "none";
             keep.style.transform = "translateX(0)";
             layer.style.transition = "none";
             layer.style.transform = `translateX(${paneW}px)`;
-            void keep.offsetWidth; // 强制回流，让下面的位移以过渡形式播放
+            void keep.offsetWidth;
             keep.style.transition = `transform ${DUR}ms ${EASE}`;
             layer.style.transition = `transform ${DUR}ms ${EASE}`;
             keep.style.transform = `translateX(${-paneW}px)`;
             layer.style.transform = "translateX(0)";
-            tabAnimCleanupRef.current = () => {
+            tabAnimCleanupRef.current = (targetPath: string) => {
                 keep.style.transition = "none";
-                keep.style.display = "none"; // 恢复 React 侧的隐藏意图
+                keep.style.display = targetPath === "home" ? "" : "none";
                 keep.style.transform = "";
                 layer.style.transition = "none";
                 layer.style.transform = "";
             };
         } else {
+            keep.style.display = "";
             keep.style.transition = "none";
             keep.style.transform = `translateX(${-paneW}px)`;
             void keep.offsetWidth;
             keep.style.transition = `transform ${DUR}ms ${EASE}`;
             keep.style.transform = "translateX(0)";
-            tabAnimCleanupRef.current = () => {
+            tabAnimCleanupRef.current = (targetPath: string) => {
                 keep.style.transition = "none";
+                keep.style.display = targetPath === "home" ? "" : "none";
                 keep.style.transform = "";
             };
         }
         const cleanup = tabAnimCleanupRef.current;
-        window.setTimeout(() => {
+        const scheduledPath = route.path;
+        tabAnimTimerRef.current = window.setTimeout(() => {
+            tabAnimTimerRef.current = null;
             if (tabAnimCleanupRef.current === cleanup) {
-                cleanup();
+                cleanup(scheduledPath);
                 tabAnimCleanupRef.current = null;
             }
         }, DUR + 40);
     }, [activeTab, route.path]);
 
-    // 设置类页面（含音源设置面板）与文件夹选择页不展示底部播放条，聚焦配置操作
+    // 设置类页面、文件夹选择页及多选态不展示底部悬浮播放条，聚焦配置/批量操作
+    // （音源选择弹层不再隐藏 MiniPlayer，避免遮罩背后页面跳动）
+    const currentMusic = useCurrentMusic();
+    const multiSelectActive = useAtomValue(multiSelectCountAtom) > 0;
     const hideMiniPlayer =
-        sourceSelectOpen ||
         route.path === "settings" ||
         route.path === "backupRestore" ||
         route.path === "settingsWebdav" ||
         route.path === "settingsProxy" ||
         route.path === "folderSelect";
+    const showMiniPlayer = !hideMiniPlayer && !multiSelectActive && Boolean(currentMusic);
+    const chromeMode =
+        showMiniPlayer && isTabRoot
+            ? "both"
+            : isTabRoot
+              ? "tab"
+              : showMiniPlayer
+                ? "mini"
+                : "none";
     useEffect(() => {
         // 初始化：插件宿主、播放器、喜欢的音乐歌单
         ensureLikesSheet();
@@ -257,7 +280,7 @@ export default function App() {
 
     return (
         <div className="app-root">
-            <div className="phone-frame">
+            <div className="phone-frame" data-chrome={chromeMode}>
                 <div className="page-swap" ref={swapRef}>
                     {/* 发现页常驻缓存：跳转任何页面都保留推荐/歌单/排行榜的数据与滚动位置 */}
                     <div
@@ -272,10 +295,12 @@ export default function App() {
                         </div>
                     )}
                 </div>
-                {!hideMiniPlayer && <MiniPlayer />}
-                {/* Tab 栏自带 safe-bottom 内边距；播放条单独贴底时给安卓手势条 / iOS
-                    Home 指示条留出空间 */}
-                {isTabRoot ? <TabBar /> : <div className="safe-bottom-spacer" />}
+                {chromeMode !== "none" && (
+                    <div className="bottom-chrome">
+                        {showMiniPlayer && <MiniPlayer />}
+                        {isTabRoot && <TabBar />}
+                    </div>
+                )}
             </div>
             <AppDrawer />
             <NowPlaying />

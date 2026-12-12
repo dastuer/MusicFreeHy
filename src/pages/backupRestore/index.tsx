@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import SettingsSubPage from "@/pages/settings/subPage";
 import { navigate } from "@/core/router";
 import { showToast, openSingleSelect, openPrompt } from "@/core/uiAtoms";
+import { IconChevronRight } from "@/components/base/Icons";
 import {
     exportBackupToLocal,
     importBackupFromLocal,
@@ -115,22 +116,24 @@ export default function BackupRestorePage() {
         <SettingsSubPage title="备份与恢复">
             <div className="settings-group">
                 <div className="settings-group-title">备份与恢复</div>
-                <div className="settings-row" onClick={pickResumeMode}>
+                <div className="settings-row clickable" onClick={pickResumeMode}>
                     <span className="settings-row-label">恢复方式</span>
                     <span className="settings-value">
                         {RESUME_MODE_OPTIONS.find((m) => m.value === resumeMode)?.label}
                     </span>
-                    <span className="settings-value">›</span>
+                    <span className="settings-chevron">
+                        <IconChevronRight size={16} />
+                    </span>
                 </div>
             </div>
 
             <div className="settings-group">
                 <div className="settings-group-title">本地备份</div>
-                <div className="settings-row" onClick={doExport}>
+                <div className="settings-row clickable" onClick={doExport}>
                     <span className="settings-row-label">备份到本地</span>
                     <span className="settings-value">导出</span>
                 </div>
-                <div className="settings-row" onClick={() => fileRef.current?.click()}>
+                <div className="settings-row clickable" onClick={() => fileRef.current?.click()}>
                     <span className="settings-row-label">
                         从本地文件恢复
                         {localSummary && <div className="settings-row-desc">{localSummary}</div>}
@@ -150,23 +153,27 @@ export default function BackupRestorePage() {
                         }}
                     />
                 </div>
-                <div className="settings-row" onClick={doImportFromUrl}>
+                <div className="settings-row clickable" onClick={doImportFromUrl}>
                     <span className="settings-row-label">从远程URL中恢复</span>
-                    <span className="settings-value">›</span>
+                    <span className="settings-chevron">
+                        <IconChevronRight size={16} />
+                    </span>
                 </div>
             </div>
 
             <div className="settings-group">
                 <div className="settings-group-title">WebDAV</div>
-                <div className="settings-row" onClick={() => navigate("settingsWebdav")}>
+                <div className="settings-row clickable" onClick={() => navigate("settingsWebdav")}>
                     <span className="settings-row-label">WebDAV 设置</span>
-                    <span className="settings-value">›</span>
+                    <span className="settings-chevron">
+                        <IconChevronRight size={16} />
+                    </span>
                 </div>
-                <div className="settings-row" onClick={doBackupToWebdav}>
+                <div className="settings-row clickable" onClick={doBackupToWebdav}>
                     <span className="settings-row-label">备份到 WebDAV</span>
                     <span className="settings-value">上传</span>
                 </div>
-                <div className="settings-row" onClick={doResumeFromWebdav}>
+                <div className="settings-row clickable" onClick={doResumeFromWebdav}>
                     <span className="settings-row-label">
                         从 WebDAV 恢复
                         {webdavSummary && (

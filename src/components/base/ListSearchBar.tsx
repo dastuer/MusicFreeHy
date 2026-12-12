@@ -4,32 +4,30 @@ import { IconClose, IconSearch } from "./Icons";
 import type { ListSearch } from "@/hooks/useListSearch";
 
 /**
- * 列表页局部搜索框：覆盖在页面顶栏上（CSS 负 margin 上移叠住 sub-header），
- * 聚焦时占满导航栏；失焦后搜索框保留（过滤继续生效），
- * 点右侧「取消」或系统返回才退出并还原顶栏与列表。
- * 自带清空与「无结果」空态。
+ * 列表页局部搜索框：覆盖在页面顶栏上（CSS 负 margin 上移叠住 sub-header）。
+ * 详情页（带 .detail-hero 负 margin）应传 hideEmptyTip，并在列表区用 <ListSearchEmpty />
+ * 展示无结果提示，避免被 hero 背景盖住。
  */
 export default function ListSearchBar({
     search,
     placeholder = "搜索歌曲 / 歌手 / 专辑",
+    hideEmptyTip = false,
 }: {
     search: ListSearch;
     placeholder?: string;
+    hideEmptyTip?: boolean;
 }) {
     const inputRef = useRef<HTMLInputElement | null>(null);
-    // 返回层注册推迟一拍：本组件挂载即「打开态」，而 StrictMode 的挂载→卸载→重挂载
-    // 会让首次卸载的 history.back() 误弹重挂载压入的记录，历史错位会把页面弹回 about:blank
     const [backReady, setBackReady] = useState(false);
 
-    // 等吸顶定位与页面进入动画稳定后再聚焦抬键盘，避免键盘顶飞首帧布局
     useEffect(() => {
-        const t = setTimeout(() => inputRef.current?.focus(), 150);
-        return () => clearTimeout(t);
+        const t = window.setTimeout(() => inputRef.current?.focus(), 150);
+        return () => window.clearTimeout(t);
     }, []);
 
     useEffect(() => {
-        const t = setTimeout(() => setBackReady(true), 0);
-        return () => clearTimeout(t);
+        const t = window.setTimeout(() => setBackReady(true), 0);
+        return () => window.clearTimeout(t);
     }, []);
 
     useBackLayer(backReady, "list-search", search.close);
@@ -46,7 +44,6 @@ export default function ListSearchBar({
                         onChange={(e) => search.setQuery(e.target.value)}
                         onKeyDown={(e) => {
                             if (e.key === "Enter") {
-                                // 搜索键即收起键盘：过滤结果保留，搜索框不退出
                                 (e.target as HTMLInputElement).blur();
                             }
                         }}
@@ -55,6 +52,7 @@ export default function ListSearchBar({
                     {search.query && (
                         <button
                             className="ls-clear"
+                            aria-label="清空"
                             onMouseDown={(e) => e.preventDefault()}
                             onClick={() => search.setQuery("")}
                             title="清空"
@@ -67,9 +65,15 @@ export default function ListSearchBar({
                     取消
                 </button>
             </div>
-            {search.active && !search.matchCount && (
-                <div className="empty-tip">没有找到「{search.query.trim()}」相关的歌曲</div>
-            )}
+            {!hideEmptyTip && <ListSearchEmpty search={search} />}
         </>
     );
+}
+
+/** 局部搜索无结果提示：放在内容区中，避免与详情页 hero / 进度栏重叠 */
+export function ListSearchEmpty({ search }: { search: ListSearch }) {
+    if (!search.active || search.matchCount > 0) {
+        return null;
+    }
+    return <div className="empty-tip">没有找到「{search.query.trim()}」相关的歌曲</div>;
 }

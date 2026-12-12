@@ -1,8 +1,11 @@
-import { IconDownload, IconHeart, IconTrash } from "./Icons";
+import { useLayoutEffect } from "react";
+import { getDefaultStore } from "jotai";
+import { multiSelectCountAtom } from "@/core/uiAtoms";
+import { IconDownload, IconHeart, IconListMusic, IconTrash } from "./Icons";
 
 /**
- * 多选模式底部操作栏：下载 / 收藏 / 喜欢 / 删除（按需传入，未传的不渲染）。
- * sticky 吸底，未选中任何歌曲时按钮置灰。
+ * 多选模式底部操作栏：下载 / 收藏到歌单 / 喜欢 / 删除（按需传入，未传的不渲染）。
+ * sticky 吸底，挂载期间自动收起底部悬浮迷你播放条，未选中任何歌曲时按钮置灰。
  */
 export default function SelectActionsBar({
     count,
@@ -19,6 +22,14 @@ export default function SelectActionsBar({
     onDelete?: () => void;
     downloading?: boolean;
 }) {
+    useLayoutEffect(() => {
+        const store = getDefaultStore();
+        store.set(multiSelectCountAtom, store.get(multiSelectCountAtom) + 1);
+        return () => {
+            store.set(multiSelectCountAtom, Math.max(0, store.get(multiSelectCountAtom) - 1));
+        };
+    }, []);
+
     const disabled = count === 0;
     return (
         <div className="select-actions-bar">
@@ -33,8 +44,8 @@ export default function SelectActionsBar({
                 </button>
             )}
             <button className="select-action" disabled={disabled} onClick={onCollect}>
-                <IconHeart size={21} />
-                <span>收藏</span>
+                <IconListMusic size={21} />
+                <span>收藏到歌单</span>
             </button>
             {onLike && (
                 <button className="select-action" disabled={disabled} onClick={onLike}>

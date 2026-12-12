@@ -37,7 +37,7 @@ import Cover from "@/components/base/Cover";
 import MusicList from "@/components/base/MusicList";
 import PlayAllBar from "@/components/base/PlayAllBar";
 import SelectActionsBar from "@/components/base/SelectActionsBar";
-import ListSearchBar from "@/components/base/ListSearchBar";
+import ListSearchBar, { ListSearchEmpty } from "@/components/base/ListSearchBar";
 import { useListSearch } from "@/hooks/useListSearch";
 import {
     IconBack,
@@ -150,12 +150,21 @@ export default function LocalMusicPage() {
     /* 局部搜索：过滤仅作用于列表视图与播放全部 */
     const search = useListSearch(musicList);
     const viewList = search.active ? search.filtered : musicList;
+    const viewKeySet = useMemo(
+        () => new Set(viewList.map((it) => `${it.platform}-${it.id}`)),
+        [viewList],
+    );
 
-    /* 多选（收藏 / 喜欢 / 删除） */
+    /* 多选（收藏 / 喜欢 / 删除）：过滤态下仅对当前可见列表生效，避免误删隐藏歌曲 */
     const [selectMode, setSelectMode] = useState(false);
     const [picked, setPicked] = useState<IMusic.IMusicItem[]>([]);
     // recordById 的键就是 localPath（= 本地条目的 id），O(1) 判断替代逐条扫全表
-    const selected = picked.filter((it) => it.platform === "local" && recordById.has(it.id));
+    const selected = picked.filter(
+        (it) =>
+            it.platform === "local" &&
+            recordById.has(it.id) &&
+            viewKeySet.has(`${it.platform}-${it.id}`),
+    );
     const selectedKeys = new Set(selected.map((it) => `${it.platform}-${it.id}`));
 
     const enterSelect = () => {
@@ -166,6 +175,7 @@ export default function LocalMusicPage() {
         setSelectMode(false);
         setPicked([]);
     };
+    useBackLayer(selectMode, "local-multi-select", exitSelect);
     const toggleSelect = (item: IMusic.IMusicItem) => {
         setPicked((prev) => {
             const idx = prev.findIndex((it) => it.platform === item.platform && it.id === item.id);
@@ -177,14 +187,14 @@ export default function LocalMusicPage() {
     };
 
     const playAll = () => {
-        if (musicList.length) {
+        if (viewList.length) {
             TrackPlayerSingleton.playWithReplacePlayList(
-                TrackPlayerSingleton.pickPlayAllStart(musicList),
-                musicList,
+                TrackPlayerSingleton.pickPlayAllStart(viewList),
+                viewList,
                 "localMusic",
             );
         } else {
-            showToast("本地音乐列表是空的，先扫描一下吧");
+            showToast(musicList.length ? "没有匹配的本地音乐" : "本地音乐列表是空的，先扫描一下吧");
         }
     };
 
@@ -387,28 +397,36 @@ export default function LocalMusicPage() {
     useBackLayer(matchOpen, "local-match-sheet", () => setMatchOpen(false));
 
     return (
-        <div className={selectMode ? "page selecting" : "page"} style={{ padding: 0 }}>
+        <div className={selectMode ? "page selecting" : "page"}>
             <div className="sub-header">
-                <button className="icon-btn" onClick={() => goBack()}>
+                <button className="icon-btn" aria-label="返回" onClick={() => goBack()}>
                     <IconBack size={22} />
                 </button>
                 <span className="sub-header-title">本地音乐</span>
                 <div className="sub-header-actions">
                     <button
                         className="icon-btn"
+                        aria-label="搜索本地音乐"
                         onClick={() => (search.open ? search.close() : search.setOpen(true))}
                         title="搜索本地音乐"
                     >
                         <IconSearch size={20} />
                     </button>
-                    <button className="icon-btn" onClick={openMoreMenu} title="更多操作">
+                    <button
+                        className="icon-btn"
+                        aria-label="更多操作"
+                        onClick={openMoreMenu}
+                        title="更多操作"
+                    >
                         <IconMore size={20} />
                     </button>
                 </div>
             </div>
 
             {/* 局部搜索栏 */}
-            {search.open && <ListSearchBar search={search} placeholder="搜索本地音乐" />}
+            {search.open && (
+                <ListSearchBar search={search} placeholder="搜索本地音乐" hideEmptyTip />
+            )}
 
             {/* 匹配进度条：独立组件，进度 / 当前曲目每首歌都变时不带动整页重渲染 */}
             <LocalMatchBar />
@@ -425,6 +443,7 @@ export default function LocalMusicPage() {
                         onSelectAll={() => setPicked([...viewList])}
                         onDeselectAll={() => setPicked([])}
                     />
+                    <ListSearchEmpty search={search} />
                     <MusicList
                         musicList={viewList}
                         listId="localMusic"
@@ -487,70 +506,74 @@ export default function LocalMusicPage() {
             {scanOpen && (
                 <div className="sheet-mask" onClick={() => setScanOpen(false)}>
                     <div className="action-sheet lm-scan-sheet" onClick={(e) => e.stopPropagation()}>
+                        <div className="sheet-handle" />
                         <div className="action-sheet-song">
                             <div className="action-sheet-song-title">扫描本地音乐</div>
                             <div className="action-sheet-song-artist">
                                 {dirsDefault ? "当前扫描默认目录" : "已自定义扫描目录"}
                             </div>
                         </div>
-                        <div className="lm-dir-list">
-                            {dirs.map((dir) => (
-                                <div key={dir.path} className="lm-dir-row">
-                                    <span className="lm-dir-icon">
-                                        <IconFolderMusic size={16} />
-                                    </span>
-                                    <div className="lm-dir-info">
-                                        <div className="lm-dir-label">{scanDirLabel(dir)}</div>
-                                        <div className="lm-dir-path">{dir.path}</div>
+                        <div className="lm-sheet-body">
+                            <div className="lm-dir-list">
+                                {dirs.map((dir) => (
+                                    <div key={dir.path} className="lm-dir-row">
+                                        <span className="lm-dir-icon">
+                                            <IconFolderMusic size={16} />
+                                        </span>
+                                        <div className="lm-dir-info">
+                                            <div className="lm-dir-label">{scanDirLabel(dir)}</div>
+                                            <div className="lm-dir-path">{dir.path}</div>
+                                        </div>
+                                        {platform === "android" && (
+                                            <button
+                                                className="icon-btn lm-dir-remove"
+                                                aria-label="移除该目录"
+                                                onClick={() => removeDir(dir.path)}
+                                                title="移除该目录"
+                                            >
+                                                <IconClose size={15} />
+                                            </button>
+                                        )}
                                     </div>
-                                    {platform === "android" && (
-                                        <button
-                                            className="icon-btn lm-dir-remove"
-                                            onClick={() => removeDir(dir.path)}
-                                            title="移除该目录"
-                                        >
-                                            <IconClose size={15} />
+                                ))}
+                                {!dirs.length && (
+                                    <div className="lm-dir-empty">还没有扫描目录，添加一个吧</div>
+                                )}
+                            </div>
+                            {platform === "android" && (
+                                <div className="lm-dir-ops">
+                                    <button className="lm-add-dir" onClick={addDir}>
+                                        <IconFolderPlus size={17} />
+                                        添加扫描目录
+                                    </button>
+                                    {!dirsDefault && (
+                                        <button className="lm-reset-dirs" onClick={resetDirs}>
+                                            恢复默认
                                         </button>
                                     )}
                                 </div>
-                            ))}
-                            {!dirs.length && (
-                                <div className="lm-dir-empty">还没有扫描目录，添加一个吧</div>
                             )}
-                        </div>
-                        {platform === "android" && (
-                            <div className="lm-dir-ops">
-                                <button className="lm-add-dir" onClick={addDir}>
-                                    <IconFolderPlus size={17} />
-                                    添加扫描目录
-                                </button>
-                                {!dirsDefault && (
-                                    <button className="lm-reset-dirs" onClick={resetDirs}>
-                                        恢复默认
-                                    </button>
-                                )}
-                            </div>
-                        )}
-                        <div
-                            className="lm-skip-row"
-                            onClick={() => {
-                                const next = !skipShort;
-                                setSkipShort(next);
-                                setSkipShortEnabled(next);
-                            }}
-                        >
-                            <div className="lm-skip-info">
-                                <div className="lm-skip-label">
-                                    跳过 {SHORT_AUDIO_SECONDS} 秒以内的音频
+                            <div
+                                className="lm-skip-row"
+                                onClick={() => {
+                                    const next = !skipShort;
+                                    setSkipShort(next);
+                                    setSkipShortEnabled(next);
+                                }}
+                            >
+                                <div className="lm-skip-info">
+                                    <div className="lm-skip-label">
+                                        跳过 {SHORT_AUDIO_SECONDS} 秒以内的音频
+                                    </div>
+                                    <div className="lm-skip-desc">短提示音、铃声等通常不是正式曲目</div>
                                 </div>
-                                <div className="lm-skip-desc">短提示音、铃声等通常不是正式曲目</div>
+                                <span className={`plugin-switch ${skipShort ? "on" : ""}`} />
                             </div>
-                            <span className={`plugin-switch ${skipShort ? "on" : ""}`} />
                         </div>
                         <button className="lm-scan-btn" disabled={scanning} onClick={startScan}>
                             {scanning ? "扫描中…" : "开始扫描"}
                         </button>
-                        <button className="action-sheet-item cancel" onClick={() => setScanOpen(false)}>
+                        <button className="action-sheet-cancel" onClick={() => setScanOpen(false)}>
                             取消
                         </button>
                     </div>
@@ -561,50 +584,53 @@ export default function LocalMusicPage() {
             {matchOpen && (
                 <div className="sheet-mask" onClick={() => setMatchOpen(false)}>
                     <div className="action-sheet lm-scan-sheet" onClick={(e) => e.stopPropagation()}>
+                        <div className="sheet-handle" />
                         <div className="action-sheet-song">
                             <div className="action-sheet-song-title">匹配歌词与封面</div>
                             <div className="action-sheet-song-artist">
                                 用音源搜索候选，按标题 / 歌手 / 时长自动匹配
                             </div>
                         </div>
-                        <div className="lm-match-source" onClick={pickMatchSource}>
-                            <span className="lm-dir-icon">
-                                <IconMusic size={16} />
-                            </span>
-                            <div className="lm-dir-info">
-                                <div className="lm-dir-label">匹配音源</div>
-                                <div className="lm-dir-path">
-                                    {matchSources.find((p) => p.hash === matchSourceHash)?.name ??
-                                        "默认音源"}
+                        <div className="lm-sheet-body">
+                            <div className="lm-match-source" onClick={pickMatchSource}>
+                                <span className="lm-dir-icon">
+                                    <IconMusic size={16} />
+                                </span>
+                                <div className="lm-dir-info">
+                                    <div className="lm-dir-label">匹配音源</div>
+                                    <div className="lm-dir-path">
+                                        {matchSources.find((p) => p.hash === matchSourceHash)?.name ??
+                                            "默认音源"}
+                                    </div>
                                 </div>
+                                <span className="lm-dir-remove">
+                                    <IconChevronRight size={15} />
+                                </span>
                             </div>
-                            <span className="lm-dir-remove">
-                                <IconChevronRight size={15} />
-                            </span>
+                            {(
+                                [
+                                    ["matchLyric", matchLyric, setMatchLyric, "匹配歌词", "匹配到带时间轴的 LRC，播放页滚动展示"],
+                                    ["matchCover", matchCover, setMatchCover, "匹配封面", "下载专辑封面，替换列表与播放页展示"],
+                                    ["skipMatched", skipMatched, setSkipMatched, "跳过已匹配的歌曲", "已有歌词或封面的歌曲不再重复处理"],
+                                ] as const
+                            ).map(([key, value, setter, label, desc]) => (
+                                <div
+                                    key={key}
+                                    className="lm-skip-row"
+                                    onClick={() => setter(!value)}
+                                >
+                                    <div className="lm-skip-info">
+                                        <div className="lm-skip-label">{label}</div>
+                                        <div className="lm-skip-desc">{desc}</div>
+                                    </div>
+                                    <span className={`plugin-switch ${value ? "on" : ""}`} />
+                                </div>
+                            ))}
                         </div>
-                        {(
-                            [
-                                ["matchLyric", matchLyric, setMatchLyric, "匹配歌词", "匹配到带时间轴的 LRC，播放页滚动展示"],
-                                ["matchCover", matchCover, setMatchCover, "匹配封面", "下载专辑封面，替换列表与播放页展示"],
-                                ["skipMatched", skipMatched, setSkipMatched, "跳过已匹配的歌曲", "已有歌词或封面的歌曲不再重复处理"],
-                            ] as const
-                        ).map(([key, value, setter, label, desc]) => (
-                            <div
-                                key={key}
-                                className="lm-skip-row"
-                                onClick={() => setter(!value)}
-                            >
-                                <div className="lm-skip-info">
-                                    <div className="lm-skip-label">{label}</div>
-                                    <div className="lm-skip-desc">{desc}</div>
-                                </div>
-                                <span className={`plugin-switch ${value ? "on" : ""}`} />
-                            </div>
-                        ))}
                         <button className="lm-scan-btn" onClick={startMatch}>
                             开始匹配（共 {records.length} 首）
                         </button>
-                        <button className="action-sheet-item cancel" onClick={() => setMatchOpen(false)}>
+                        <button className="action-sheet-cancel" onClick={() => setMatchOpen(false)}>
                             取消
                         </button>
                     </div>

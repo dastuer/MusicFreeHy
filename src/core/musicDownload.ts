@@ -71,6 +71,8 @@ export interface IDownloadTask {
     /** 直落磁盘的目标路径（Android 绝对路径 / iOS 沙盒内相对路径）：
      *  直落下载启动时记录，停止 / 清除失败时按它清理 .part 残留 */
     destPath?: string;
+    /** 创建任务时的保存位置：iOS 清理 .part 时按原位置删，避免设置改路径后删错目录 */
+    destLocation?: DownloadLocation;
 }
 
 /** 下载队列（排队 / 下载中 / 暂停 / 失败的任务）：入队即出现在「我的下载」页，实时落盘、重启恢复 */
@@ -197,6 +199,13 @@ function readPersistedTasks(): IDownloadTask[] {
                     addedAt: typeof it.addedAt === "number" ? it.addedAt : Date.now(),
                     addedSeq: typeof it.addedSeq === "number" ? it.addedSeq : 0,
                     destPath: typeof it.destPath === "string" ? it.destPath : undefined,
+                    destLocation:
+                        it.destLocation === "system" ||
+                        it.destLocation === "documents" ||
+                        it.destLocation === "data" ||
+                        it.destLocation === "external"
+                            ? it.destLocation
+                            : undefined,
                 }),
             );
     } catch {
@@ -214,12 +223,14 @@ addedSeqCounter = restoredTasks.reduce((m, t) => Math.max(m, t.addedSeq), 0);
 lastPersistedSig = tasksStructSig(restoredTasks);
 if (restoredTasks.length) {
     bootStore.set(downloadTasksAtom, restoredTasks);
-    // 恢复批次的总览计数：上次失败的任务计入失败数，其余待手动继续
+    // 恢复批次的总览计数：上次失败的任务同时计入 done 与 fail，
+    // 避免用户点「重试失败 / 清除失败」扣减 done 时出现负数
+    const failedCount = restoredTasks.filter((t) => t.status === "error").length;
     bootStore.set(downloadCounterAtom, {
         total: restoredTasks.length,
-        done: 0,
+        done: failedCount,
         ok: 0,
-        fail: restoredTasks.filter((t) => t.status === "error").length,
+        fail: failedCount,
     });
 }
 bootStore.sub(downloadTasksAtom, () => {
@@ -494,7 +505,9 @@ export async function removeDownloadRecords(
         return EMPTY_REMOVE_RESULT;
     }
     const { fileDeleted, fileFailed } = await deleteRecordFiles(removedRecords);
-    writeRecords(list.filter((it) => !keys.has(recordKey(it))));
+    // 异步删文件期间可能有新下载完成写入：重读最新记录后再移除目标键，不覆盖新增记录
+    const latest = readRecords();
+    writeRecords(latest.filter((it) => !keys.has(recordKey(it))));
     return {
         removed: removedRecords.length,
         fileDeleted,
@@ -509,8 +522,10 @@ export async function clearDownloadRecords(): Promise<IRemoveDownloadResult> {
     if (!list.length) {
         return EMPTY_REMOVE_RESULT;
     }
+    const removedKeys = new Set(list.map(recordKey));
     const { fileDeleted, fileFailed } = await deleteRecordFiles(list);
-    writeRecords([]);
+    const latest = readRecords();
+    writeRecords(latest.filter((it) => !removedKeys.has(recordKey(it))));
     return {
         removed: list.length,
         fileDeleted,
@@ -668,7 +683,7 @@ async function saveBlob(
 /* ---------- 原生直落磁盘下载（优先通道；分块过桥降级为回退） ---------- */
 
 /** 尽力清理直落磁盘的 .part 临时文件（destPath + ".part"），失败不阻断 */
-async function cleanupPartFile(destPath: string) {
+async function cleanupPartFile(destPath: string, destLocation?: DownloadLocation) {
     const platform = nativePlatform();
     if (!platform) {
         return;
@@ -677,10 +692,11 @@ async function cleanupPartFile(destPath: string) {
         if (platform === "android") {
             await callNativeMethod("Storage", "deleteFile", { path: `${destPath}.part` });
         } else {
-            // iOS 的 destPath 是沙盒内相对路径，目录按当前保存位置换算（尽力而为）
+            // iOS 的 destPath 是沙盒内相对路径：优先按任务创建时的保存位置定位目录
+            const loc = destLocation ?? getDownloadSaveTarget();
             await callNativeMethod("Filesystem", "deleteFile", {
                 path: `${destPath}.part`,
-                directory: getDownloadSaveTarget() === "data" ? "DATA" : "DOCUMENTS",
+                directory: loc === "data" ? "DATA" : "DOCUMENTS",
             });
         }
     } catch {
@@ -790,8 +806,12 @@ async function directNativeDownload(
             destPath = joinSavePath(getDownloadSubfolder(), filename);
             nativeDestPath = `${base}/${destPath}`;
         }
-        // 记录清理锚点：停止 / 清除失败时按 destPath 拼 ".part" 删除残留
-        patchTask(key, { destPath });
+        // 记录清理锚点与原保存位置：停止 / 清除失败时按 destPath + destLocation 清理 .part
+        patchTask(key, { destPath, destLocation: target });
+
+        if (signal.aborted) {
+            throw Object.assign(new Error("aborted"), { name: "AbortError" });
+        }
 
         // 中止 → 原生端取消（保留 .part 供续传）；完成后监听器随调用结束自动解绑
         const onAbort = () => {
@@ -1399,6 +1419,9 @@ async function runTask(key: string) {
         const res = await TrackPlayerSingleton.resolveMediaUrl(musicItem, quality, undefined, {
             ignoreLocalDownload: true,
         });
+        if (abort.signal.aborted) {
+            throw Object.assign(new Error("aborted"), { name: "AbortError" });
+        }
         if (!res.ok) {
             throw new Error(res.reason);
         }
@@ -1474,11 +1497,18 @@ async function runTask(key: string) {
             }
             // 等待删除完成再重试：直落路径按 .part 续传，删干净才能避免新旧直链拼接
             if (outcome.directDestPath) {
-                await cleanupPartFile(outcome.directDestPath);
+                const curTask = store.get(downloadTasksAtom).find((t) => t.key === key);
+                await cleanupPartFile(outcome.directDestPath, curTask?.destLocation);
+            }
+            if (abort.signal.aborted) {
+                throw Object.assign(new Error("aborted"), { name: "AbortError" });
             }
             const retry = await TrackPlayerSingleton.resolveMediaUrl(musicItem, lower, url, {
                 ignoreLocalDownload: true,
             });
+            if (abort.signal.aborted) {
+                throw Object.assign(new Error("aborted"), { name: "AbortError" });
+            }
             if (!retry.ok || !(retry.source?.url ?? retry.src)) {
                 const reason = retry.ok ? "没有可用音源" : retry.reason;
                 throw new Error(
@@ -1586,10 +1616,15 @@ export function stopAllDownloads() {
     store.set(downloadTasksAtom, (prev) => prev.filter((t) => t.status === "error"));
     bumpCounter(0, removed.length);
     activeAborts.forEach((abort) => abort.abort());
-    // 直落磁盘的任务尽力清理 .part 残留（停止后任务不存在，续传锚点一并移除）
+    // 直落磁盘的任务先等待原生取消落定再清理 .part，避免原生仍写入时删错/残留
     for (const t of removed) {
         if (t.destPath) {
-            void cleanupPartFile(t.destPath);
+            const { key, destPath, destLocation } = t;
+            void nativeCancelDownload(key)
+                .catch(() => {})
+                .finally(() => {
+                    void cleanupPartFile(destPath, destLocation);
+                });
         }
     }
     showToast("已停止下载任务", 2400);
@@ -1635,7 +1670,7 @@ export function clearFailedDownloads() {
     // 失败任务的 .part 本为重试续传保留，任务被清除即失去归属，尽力一并清理
     for (const t of failedTasks) {
         if (t.destPath) {
-            void cleanupPartFile(t.destPath);
+            void cleanupPartFile(t.destPath, t.destLocation);
         }
     }
     bumpCounter(-failedTasks.length, -failedTasks.length, 0, -failedTasks.length);

@@ -20,6 +20,7 @@ import {
     scanLocalMusic,
     setCustomScanDirs,
 } from "@/core/localMusic";
+import Spinner from "@/components/base/Spinner";
 import {
     IconBack,
     IconCheck,
@@ -352,7 +353,11 @@ export default function FolderSelectPage({ mode }: { mode: "single" | "multi" })
             goBack();
         }
     };
-    useBackLayer(segs.length > 0, "folder-select-up", goUp);
+    useBackLayer(segs.length > 0, "folder-select-up", () => {
+        const remain = segs.length - 1;
+        goUp();
+        return remain > 0 ? false : undefined;
+    });
 
     if (!platform) {
         return (
@@ -619,7 +624,12 @@ export default function FolderSelectPage({ mode }: { mode: "single" | "multi" })
                     </div>
                 )}
 
-                {dirs === null && !error && <div className="fsp-state">正在读取…</div>}
+                {dirs === null && !error && (
+                    <div className="fsp-state">
+                        <Spinner size={20} />
+                        <span>正在读取…</span>
+                    </div>
+                )}
                 {error && (
                     <div className="fsp-state fsp-state-error">
                         <span>无法读取该目录：{error}</span>
@@ -652,25 +662,37 @@ export default function FolderSelectPage({ mode }: { mode: "single" | "multi" })
                             {filtered ? (
                                 <span className="fsp-filtered">已过滤</span>
                             ) : mode === "multi" ? (
-                                <span
-                                    className={`fsp-check ${isChecked ? "on" : ""}`}
+                                <button
+                                    type="button"
+                                    className="fsp-check-hit"
+                                    aria-label={isChecked ? `取消选择 ${d.name}` : `选择 ${d.name}`}
                                     onClick={(e) => {
                                         e.stopPropagation();
                                         toggleCheck(d.name);
                                     }}
                                 >
-                                    {isChecked && <IconCheck size={14} />}
-                                </span>
+                                    <span className={`fsp-check ${isChecked ? "on" : ""}`}>
+                                        {isChecked && <IconCheck size={14} />}
+                                    </span>
+                                </button>
                             ) : (
-                                <span
-                                    className={`fsp-check ${rowAbs === checkedAbs ? "on" : ""}`}
+                                <button
+                                    type="button"
+                                    className="fsp-check-hit"
+                                    aria-label={
+                                        rowAbs === checkedAbs
+                                            ? `取消选择 ${d.name}`
+                                            : `选择 ${d.name}`
+                                    }
                                     onClick={(e) => {
                                         e.stopPropagation();
                                         pickCheck(d.name);
                                     }}
                                 >
-                                    {rowAbs === checkedAbs && <IconCheck size={14} />}
-                                </span>
+                                    <span className={`fsp-check ${rowAbs === checkedAbs ? "on" : ""}`}>
+                                        {rowAbs === checkedAbs && <IconCheck size={14} />}
+                                    </span>
+                                </button>
                             )}
                         </div>
                     );

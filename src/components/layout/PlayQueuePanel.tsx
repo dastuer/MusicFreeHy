@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useAtomValue, useSetAtom } from "jotai";
 import {
     TrackPlayerSingleton,
@@ -7,39 +7,47 @@ import {
     useRepeatMode,
     useMusicState,
 } from "@/core/trackPlayer";
-import { queueOpenAtom } from "@/core/uiAtoms";
+import type { MusicRepeatMode } from "@/core/trackPlayer";
+import { openConfirm, queueOpenAtom, showToast } from "@/core/uiAtoms";
 import { useBackLayer } from "@/core/systemBack";
 import { useListSearch } from "@/hooks/useListSearch";
 import {
     IconRepeatOff,
-    IconRepeatQueue,
+    IconShuffle,
     IconRepeatSingle,
     IconPlaying,
     IconTrash,
     IconClose,
     IconSearch,
-    IconMenu,
+    IconDragHandle,
 } from "@/components/base/Icons";
 import Spinner from "@/components/base/Spinner";
 
-const MODE_LABEL = { off: "顺序播放", queue: "列表循环", single: "单曲循环" } as const;
+const MODE_LABEL: Record<MusicRepeatMode, string> = {
+    off: "顺序播放",
+    queue: "随机播放",
+    single: "单曲循环",
+};
 
 interface IDragState {
     from: number;
     target: number;
-    /** 拖拽行跟手的位移（含列表自动滚动补偿） */
     dy: number;
     rowH: number;
+    settling?: boolean;
 }
 
-/** 拖拽中不进 React 状态的原始量（rAF/高频 move 里读写） */
 interface IDragRaw {
     from: number;
     startY: number;
     startScrollTop: number;
     lastClientY: number;
     rowH: number;
+    pointerId: number;
 }
+
+const CLOSE_MS = 180;
+const DROP_SETTLE_MS = 180;
 
 export default function PlayQueuePanel() {
     const open = useAtomValue(queueOpenAtom);
@@ -49,38 +57,141 @@ export default function PlayQueuePanel() {
     const repeatMode = useRepeatMode();
     const musicState = useMusicState();
     const search = useListSearch(playList);
-    const [searchOpen, setSearchOpen] = useState(false);
+
+    const [visible, setVisible] = useState(open);
+    const [closing, setClosing] = useState(false);
     const [drag, setDrag] = useState<IDragState | null>(null);
+
     const dragRawRef = useRef<IDragRaw | null>(null);
+    const settleTimerRef = useRef<number | null>(null);
+    const pendingDropRef = useRef<{ from: number; to: number } | null>(null);
+    const suppressRowClickRef = useRef(false);
+    const suppressTimerRef = useRef<number | null>(null);
     const listRef = useRef<HTMLDivElement | null>(null);
+    const autoScrollRafRef = useRef<number | null>(null);
+    const closeTimerRef = useRef<number | null>(null);
+    const visibleRef = useRef(visible);
+    visibleRef.current = visible;
 
-    // 系统返回先收起抽屉
-    useBackLayer(open, "play-queue", () => setOpen(false));
-
-    // 收起面板时把搜索与拖拽状态一并复位，下次打开是干净的完整列表
-    useEffect(() => {
-        if (!open) {
-            setSearchOpen(false);
-            search.close();
+    const clearAutoScroll = () => {
+        if (autoScrollRafRef.current !== null) {
+            cancelAnimationFrame(autoScrollRafRef.current);
+            autoScrollRafRef.current = null;
         }
+    };
+
+    const flushPendingDrop = () => {
+        if (settleTimerRef.current !== null) {
+            window.clearTimeout(settleTimerRef.current);
+            settleTimerRef.current = null;
+        }
+        const pending = pendingDropRef.current;
+        pendingDropRef.current = null;
+        if (pending && pending.from !== pending.to) {
+            TrackPlayerSingleton.reorderMusic(pending.from, pending.to);
+        }
+    };
+
+    const resetDrag = () => {
+        clearAutoScroll();
+        flushPendingDrop();
+        dragRawRef.current = null;
+        setDrag(null);
+    };
+
+    const requestClose = () => {
+        setOpen(false);
+    };
+
+    useBackLayer(open, "play-queue", requestClose);
+
+    // 打开/收起动效与状态复位
+    useEffect(() => {
+        if (closeTimerRef.current !== null) {
+            window.clearTimeout(closeTimerRef.current);
+            closeTimerRef.current = null;
+        }
+        if (open) {
+            setClosing(false);
+            setVisible(true);
+        } else {
+            resetDrag();
+            search.close();
+            if (visibleRef.current) {
+                setClosing(true);
+                closeTimerRef.current = window.setTimeout(() => {
+                    closeTimerRef.current = null;
+                    setVisible(false);
+                    setClosing(false);
+                }, CLOSE_MS);
+            }
+        }
+        return () => {
+            if (closeTimerRef.current !== null) {
+                window.clearTimeout(closeTimerRef.current);
+                closeTimerRef.current = null;
+            }
+        };
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [open]);
 
-    if (!open) {
+    useEffect(
+        () => () => {
+            clearAutoScroll();
+            flushPendingDrop();
+            if (suppressTimerRef.current !== null) {
+                window.clearTimeout(suppressTimerRef.current);
+                suppressTimerRef.current = null;
+            }
+        },
+        [],
+    );
+
+    // 打开队列时自动定位当前播放歌曲
+    useEffect(() => {
+        if (!open || !visible || !currentMusic) {
+            return;
+        }
+        const raf = requestAnimationFrame(() => {
+            const box = listRef.current;
+            const curEl = box?.querySelector<HTMLElement>(".queue-row.current");
+            if (box && curEl) {
+                curEl.scrollIntoView({ block: "center" });
+            }
+        });
+        return () => cancelAnimationFrame(raf);
+        // 仅在刚打开时定位，切歌时不抢用户手动滚动
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [open, visible]);
+
+    const viewList = search.active ? search.filtered : playList;
+
+    // 稳定 key（允许万一队列中存在重复 platform-id 时也不撞 key，同时不绑定位置 idx）
+    const keyedList = useMemo(() => {
+        const seen = new Map<string, number>();
+        return viewList.map((item) => {
+            const base = `${item.platform}-${item.id}`;
+            const n = seen.get(base) ?? 0;
+            seen.set(base, n + 1);
+            return { item, key: n === 0 ? base : `${base}#${n}` };
+        });
+    }, [viewList]);
+
+    if (!visible) {
         return null;
     }
 
     const ModeIcon =
-        repeatMode === "queue" ? IconRepeatQueue : repeatMode === "single" ? IconRepeatSingle : IconRepeatOff;
+        repeatMode === "queue"
+            ? IconShuffle
+            : repeatMode === "single"
+              ? IconRepeatSingle
+              : IconRepeatOff;
 
-    // 搜索生效时只过滤展示，原始顺序不动；拖拽只在未过滤的真实顺序下开放
-    const viewList = search.active ? search.filtered : playList;
-
-    /** 由指针位置算落点行号：内容坐标 / 行高，向上插到目标行前、向下插到目标行后恰好同值 */
     const calcTarget = (raw: IDragRaw) => {
         const listEl = listRef.current;
         const len = playList.length;
-        if (!listEl || !len) {
+        if (!listEl || !len || raw.rowH <= 0) {
             return raw.from;
         }
         const rect = listEl.getBoundingClientRect();
@@ -99,115 +210,219 @@ export default function PlayQueuePanel() {
         });
     };
 
-    const onDragStart = (e: React.PointerEvent, index: number) => {
+    const startEdgeAutoScroll = () => {
+        if (autoScrollRafRef.current !== null) {
+            return;
+        }
+        const tick = () => {
+            const raw = dragRawRef.current;
+            const listEl = listRef.current;
+            if (!raw || !listEl) {
+                autoScrollRafRef.current = null;
+                return;
+            }
+            const rect = listEl.getBoundingClientRect();
+            let delta = 0;
+            if (raw.lastClientY < rect.top + 48) {
+                delta = -8;
+            } else if (raw.lastClientY > rect.bottom - 48) {
+                delta = 8;
+            }
+            if (delta !== 0) {
+                const prev = listEl.scrollTop;
+                listEl.scrollTop += delta;
+                if (listEl.scrollTop !== prev) {
+                    syncDragVisual(raw);
+                }
+                autoScrollRafRef.current = requestAnimationFrame(tick);
+            } else {
+                autoScrollRafRef.current = null;
+            }
+        };
+        autoScrollRafRef.current = requestAnimationFrame(tick);
+    };
+
+    const onDragStart = (e: React.PointerEvent<HTMLButtonElement>, index: number) => {
         if (search.active) {
             return;
         }
-        const row = (e.currentTarget as HTMLElement).closest(".queue-row") as HTMLElement | null;
+        if (pendingDropRef.current) {
+            flushPendingDrop();
+            setDrag(null);
+            return;
+        }
+        const row = e.currentTarget.closest(".queue-row") as HTMLElement | null;
         if (!row) {
             return;
         }
         e.preventDefault();
-        (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+        e.stopPropagation();
+        try {
+            e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+            // ignore
+        }
         const raw: IDragRaw = {
             from: index,
             startY: e.clientY,
             startScrollTop: listRef.current?.scrollTop ?? 0,
             lastClientY: e.clientY,
             rowH: row.getBoundingClientRect().height,
+            pointerId: e.pointerId,
         };
         dragRawRef.current = raw;
         syncDragVisual(raw);
     };
 
-    const onDragMove = (e: React.PointerEvent) => {
+    const onDragMove = (e: React.PointerEvent<HTMLButtonElement>) => {
         const raw = dragRawRef.current;
-        if (!raw) {
+        if (!raw || raw.pointerId !== e.pointerId) {
             return;
         }
         raw.lastClientY = e.clientY;
-        // 拖到列表上下边缘时顺手滚动（跟手滚动，无 rAF 循环，长队列中途停留不滚）
         const listEl = listRef.current;
         if (listEl) {
             const rect = listEl.getBoundingClientRect();
-            if (e.clientY < rect.top + 48) {
-                listEl.scrollTop -= 10;
-            } else if (e.clientY > rect.bottom - 48) {
-                listEl.scrollTop += 10;
+            if (e.clientY < rect.top + 48 || e.clientY > rect.bottom - 48) {
+                startEdgeAutoScroll();
+            } else {
+                clearAutoScroll();
             }
         }
         syncDragVisual(raw);
     };
 
-    const onDragEnd = () => {
+    const finishDrag = (e: React.PointerEvent<HTMLButtonElement>, commit: boolean) => {
         const raw = dragRawRef.current;
-        dragRawRef.current = null;
-        if (raw && drag && drag.target !== drag.from) {
-            TrackPlayerSingleton.reorderMusic(raw.from, drag.target);
+        if (!raw || raw.pointerId !== e.pointerId) {
+            return;
         }
-        setDrag(null);
+        try {
+            e.currentTarget.releasePointerCapture(e.pointerId);
+        } catch {
+            // ignore
+        }
+        clearAutoScroll();
+        dragRawRef.current = null;
+        raw.lastClientY = e.clientY;
+        const target = calcTarget(raw);
+        const finalTarget = commit ? target : raw.from;
+        suppressRowClickRef.current = true;
+        if (suppressTimerRef.current !== null) {
+            window.clearTimeout(suppressTimerRef.current);
+        }
+        suppressTimerRef.current = window.setTimeout(() => {
+            suppressRowClickRef.current = false;
+            suppressTimerRef.current = null;
+        }, DROP_SETTLE_MS + 120);
+        // 先平滑滑落至目标槽位，落位后再提交重排，避免松手瞬移
+        pendingDropRef.current = { from: raw.from, to: finalTarget };
+        setDrag({
+            from: raw.from,
+            target: finalTarget,
+            dy: (finalTarget - raw.from) * raw.rowH,
+            rowH: raw.rowH,
+            settling: true,
+        });
+        if (settleTimerRef.current !== null) {
+            window.clearTimeout(settleTimerRef.current);
+        }
+        settleTimerRef.current = window.setTimeout(() => {
+            settleTimerRef.current = null;
+            const pending = pendingDropRef.current;
+            pendingDropRef.current = null;
+            setDrag(null);
+            if (pending && pending.from !== pending.to) {
+                TrackPlayerSingleton.reorderMusic(pending.from, pending.to);
+            }
+        }, DROP_SETTLE_MS);
     };
 
-    /** 渲染行内位移：拖拽行跟手，途经的行整体让位滑开 */
     const rowShiftStyle = (idx: number): React.CSSProperties | undefined => {
         if (!drag) {
             return undefined;
         }
         if (idx === drag.from) {
             return {
-                transform: `translateY(${drag.dy}px)`,
-                zIndex: 2,
-                position: "relative",
-                background: "var(--hover-bg)",
-                boxShadow: "0 2px 14px rgba(0, 0, 0, 0.18)",
+                transform: `translate3d(0, ${drag.dy}px, 0)`,
             };
         }
         if (idx > drag.from && idx <= drag.target) {
-            return { transform: `translateY(${-drag.rowH}px)` };
+            return { transform: `translate3d(0, ${-drag.rowH}px, 0)` };
         }
         if (idx < drag.from && idx >= drag.target) {
-            return { transform: `translateY(${drag.rowH}px)` };
+            return { transform: `translate3d(0, ${drag.rowH}px, 0)` };
         }
         return undefined;
     };
 
+    const handleClearQueue = () => {
+        if (!playList.length) {
+            return;
+        }
+        openConfirm({
+            title: "清空播放队列",
+            message: `确定清空队列中的 ${playList.length} 首歌曲并停止播放吗？`,
+            confirmText: "清空",
+            danger: true,
+            onConfirm: () => {
+                TrackPlayerSingleton.clearPlayListAndStop();
+                showToast("已清空播放队列");
+            },
+        });
+    };
+
+    const playing = musicState === "playing";
+
     return (
-        <>
+        <div
+            className={`queue-mask${closing ? " closing" : ""}`}
+            onClick={requestClose}
+        >
             <div
-                className="dialog-mask"
-                style={{ alignItems: "flex-end", zIndex: 65 }}
-                onClick={() => setOpen(false)}
-            />
-            <div className="queue-panel">
+                className="queue-panel"
+                role="dialog"
+                aria-modal="true"
+                aria-label="播放队列"
+                onClick={(e) => e.stopPropagation()}
+            >
+                <div className="sheet-handle" />
                 <div className="queue-header">
-                    <span className="queue-mode" onClick={() => TrackPlayerSingleton.toggleRepeatMode()}>
+                    <button
+                        className="queue-mode"
+                        onClick={() => TrackPlayerSingleton.toggleRepeatMode()}
+                    >
                         <ModeIcon size={17} />
-                        {MODE_LABEL[repeatMode]}
-                    </span>
+                        <span>{MODE_LABEL[repeatMode]}</span>
+                    </button>
                     <span className="queue-count">({playList.length})</span>
                     <button
-                        className={`icon-btn queue-search-toggle ${searchOpen ? "active" : ""}`}
+                        className={`icon-btn queue-search-toggle${search.open ? " active" : ""}`}
+                        aria-label="搜索队列"
                         title="搜索队列"
                         onClick={() => {
-                            if (searchOpen) {
+                            if (search.open) {
                                 search.close();
+                            } else {
+                                search.setOpen(true);
                             }
-                            setSearchOpen(!searchOpen);
                         }}
                     >
                         <IconSearch size={18} />
                     </button>
                     <button
                         className="queue-clear icon-btn"
-                        onClick={() => TrackPlayerSingleton.clearPlayListAndStop()}
+                        aria-label="清空队列"
+                        disabled={!playList.length}
+                        onClick={handleClearQueue}
                     >
                         <IconTrash size={18} />
                     </button>
-                    <button className="icon-btn" onClick={() => setOpen(false)}>
+                    <button className="icon-btn" aria-label="关闭队列" onClick={requestClose}>
                         <IconClose size={20} />
                     </button>
                 </div>
-                {searchOpen && (
+                {search.open && (
                     <div className="queue-search">
                         <div className="search-input-wrap">
                             <IconSearch size={16} />
@@ -220,6 +435,7 @@ export default function PlayQueuePanel() {
                             {search.query && (
                                 <button
                                     className="ls-clear"
+                                    aria-label="清除关键词"
                                     onMouseDown={(e) => e.preventDefault()}
                                     onClick={() => search.setQuery("")}
                                 >
@@ -230,20 +446,31 @@ export default function PlayQueuePanel() {
                     </div>
                 )}
                 <div className="queue-list" ref={listRef}>
-                    {viewList.map((item, idx) => {
+                    {keyedList.map(({ item, key }, idx) => {
                         const isCurrent =
-                            currentMusic?.id === item.id && currentMusic?.platform === item.platform;
+                            currentMusic?.id === item.id &&
+                            currentMusic?.platform === item.platform;
                         const shift = rowShiftStyle(idx);
+                        const isDragging = drag?.from === idx;
+                        const rowCls = [
+                            "queue-row",
+                            isCurrent ? "current" : "",
+                            isDragging
+                                ? `dragging${drag?.settling ? " settling" : ""}`
+                                : drag
+                                  ? "drag-shift"
+                                  : "",
+                        ]
+                            .filter(Boolean)
+                            .join(" ");
                         return (
                             <div
-                                key={`${item.platform}-${item.id}-${idx}`}
-                                className={`queue-row ${isCurrent ? "current" : ""} ${
-                                    shift && idx !== drag?.from ? "drag-shift" : ""
-                                }`}
+                                key={key}
+                                className={rowCls}
                                 style={shift}
                                 onClick={() => {
-                                    if (!drag) {
-                                        TrackPlayerSingleton.play(item);
+                                    if (!drag && !suppressRowClickRef.current) {
+                                        void TrackPlayerSingleton.play(item);
                                     }
                                 }}
                             >
@@ -251,7 +478,7 @@ export default function PlayQueuePanel() {
                                     {isCurrent && musicState === "loading" ? (
                                         <Spinner size={14} strokeWidth={2.2} />
                                     ) : isCurrent ? (
-                                        <IconPlaying size={14} />
+                                        <IconPlaying size={14} paused={!playing} />
                                     ) : (
                                         <span className="row-num">{idx + 1}</span>
                                     )}
@@ -263,18 +490,20 @@ export default function PlayQueuePanel() {
                                 {!search.active && (
                                     <button
                                         className="queue-drag-handle"
+                                        aria-label="拖动排序"
                                         title="拖动排序"
                                         onPointerDown={(e) => onDragStart(e, idx)}
                                         onPointerMove={onDragMove}
-                                        onPointerUp={onDragEnd}
-                                        onPointerCancel={onDragEnd}
+                                        onPointerUp={(e) => finishDrag(e, true)}
+                                        onPointerCancel={(e) => finishDrag(e, false)}
                                         onClick={(e) => e.stopPropagation()}
                                     >
-                                        <IconMenu size={14} />
+                                        <IconDragHandle size={16} />
                                     </button>
                                 )}
                                 <button
                                     className="icon-btn"
+                                    aria-label={`移除 ${item.title}`}
                                     onClick={(e) => {
                                         e.stopPropagation();
                                         TrackPlayerSingleton.remove(item);
@@ -293,6 +522,6 @@ export default function PlayQueuePanel() {
                     )}
                 </div>
             </div>
-        </>
+        </div>
     );
 }

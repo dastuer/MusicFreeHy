@@ -81,11 +81,14 @@ export function usePagedMusicList<T extends { id?: string; platform?: string }>(
     const [loading, setLoading] = useState(true);
     const [loadingMore, setLoadingMore] = useState(false);
 
-    // 串行化与去重用的 ref
+    // 串行化、代次守卫与去重用的 ref
     const sourcePageRef = useRef(1);
     const fetchingRef = useRef(false);
     const pendingTurnRef = useRef<number | null>(null);
     const mountedRef = useRef(true);
+    const itemsRef = useRef<T[]>(items);
+    itemsRef.current = items;
+    const genRef = useRef(0);
 
     useEffect(() => {
         mountedRef.current = true;
@@ -97,11 +100,16 @@ export function usePagedMusicList<T extends { id?: string; platform?: string }>(
     /** 从第 1 页重新拉（resetKey / nonce / pageSize 变化时触发） */
     useEffect(() => {
         let cancelled = false;
+        const gen = ++genRef.current;
         sourcePageRef.current = 1;
+        fetchingRef.current = false;
+        pendingTurnRef.current = null;
+        setLoadingMore(false);
         setIsEnd(false);
         setStalled(false);
         setCurrentPage(1);
         setItems([]);
+        itemsRef.current = [];
         setLoading(true);
         (async () => {
             try {
@@ -110,7 +118,7 @@ export function usePagedMusicList<T extends { id?: string; platform?: string }>(
                 let pages = 0;
                 while (!end && pages < Math.min(maxSourceFetchPerTurn, 3)) {
                     const res = await fetchPageRef.current(sourcePageRef.current);
-                    if (cancelled) {
+                    if (cancelled || gen !== genRef.current) {
                         return;
                     }
                     pages += 1;
@@ -127,9 +135,10 @@ export function usePagedMusicList<T extends { id?: string; platform?: string }>(
                         break;
                     }
                 }
-                if (cancelled) {
+                if (cancelled || gen !== genRef.current) {
                     return;
                 }
+                itemsRef.current = all;
                 setItems(all);
                 setIsEnd(end);
                 if (all.length === 0 && end) {
@@ -137,13 +146,14 @@ export function usePagedMusicList<T extends { id?: string; platform?: string }>(
                 }
             } catch (e) {
                 console.warn("[pagedList] 首次加载失败", e);
-                if (!cancelled) {
+                if (!cancelled && gen === genRef.current) {
+                    itemsRef.current = [];
                     setItems([]);
                     setIsEnd(true);
                     setStalled(true);
                 }
             } finally {
-                if (!cancelled) {
+                if (!cancelled && gen === genRef.current) {
                     setLoading(false);
                 }
             }
@@ -161,53 +171,70 @@ export function usePagedMusicList<T extends { id?: string; platform?: string }>(
                 pendingTurnRef.current = targetPage;
                 return;
             }
+            const gen = genRef.current;
             fetchingRef.current = true;
             setLoadingMore(true);
             try {
+                const known = new Set(itemsRef.current.map(musicKey));
+                let accCount = itemsRef.current.length;
+                const needed = targetPage * pageSize;
                 for (let turn = 0; turn < maxSourceFetchPerTurn; turn += 1) {
+                    if (accCount >= needed) {
+                        break;
+                    }
                     const res = await fetchPageRef.current(sourcePageRef.current);
-                    if (!mountedRef.current) {
+                    if (!mountedRef.current || gen !== genRef.current) {
                         return;
                     }
                     sourcePageRef.current += 1;
-                    let noNew = false;
-                    setItems((prev) => {
-                        const existing = new Set(prev.map(musicKey));
-                        const fresh = (res.items ?? []).filter(
-                            (it: any) => !existing.has(musicKey(it)),
-                        );
-                        noNew = fresh.length === 0;
-                        return [...prev, ...fresh];
-                    });
+                    const fresh: T[] = [];
+                    for (const it of res.items ?? []) {
+                        const k = musicKey(it);
+                        if (!known.has(k)) {
+                            known.add(k);
+                            fresh.push(it);
+                        }
+                    }
+                    const noNew = fresh.length === 0;
+                    if (fresh.length) {
+                        accCount += fresh.length;
+                        setItems((prev) => {
+                            const existing = new Set(prev.map(musicKey));
+                            const next = [
+                                ...prev,
+                                ...fresh.filter((it) => !existing.has(musicKey(it))),
+                            ];
+                            itemsRef.current = next;
+                            return next;
+                        });
+                    }
                     if (res.isEnd || (res.items ?? []).length === 0 || noNew) {
                         setIsEnd(!!res.isEnd);
                         setStalled(noNew && !res.isEnd);
                         break;
                     }
-                    // 凑够了就停（保守估计：每条目都进一页）
-                    if (
-                        (turn + 1) * Math.max(1, (res.items ?? []).length) >=
-                        (targetPage - 1) * pageSize
-                    ) {
+                    if (accCount >= needed) {
                         break;
                     }
                 }
             } catch (e) {
                 console.warn("[pagedList] 翻页失败", e);
             } finally {
-                fetchingRef.current = false;
-                setLoadingMore(false);
-                if (mountedRef.current && pendingTurnRef.current !== null) {
-                    const next = pendingTurnRef.current;
-                    pendingTurnRef.current = null;
-                    if (next > currentPageRef.current) {
-                        fillUntilPage(next);
+                if (gen === genRef.current) {
+                    fetchingRef.current = false;
+                    setLoadingMore(false);
+                    if (mountedRef.current && pendingTurnRef.current !== null) {
+                        const next = pendingTurnRef.current;
+                        pendingTurnRef.current = null;
+                        if (next > currentPageRef.current) {
+                            void fillUntilPage(next);
+                        }
                     }
                 }
             }
         },
         // eslint-disable-next-line react-hooks/exhaustive-deps
-        [pageSize],
+        [pageSize, maxSourceFetchPerTurn],
     );
 
     const currentPageRef = useRef(1);
@@ -224,7 +251,7 @@ export function usePagedMusicList<T extends { id?: string; platform?: string }>(
             }
             const needed = Math.min(target, total > 0 ? total : target) * pageSize;
             if (items.length < needed && !isEnd && !stalled) {
-                fillUntilPage(target);
+                void fillUntilPage(target);
             }
         },
         // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -243,16 +270,23 @@ export function usePagedMusicList<T extends { id?: string; platform?: string }>(
     const hasMoreRef = useRef(false);
     hasMoreRef.current = !isEnd && !stalled;
 
-    const changePageSize = useCallback((size: number) => {
-        try {
-            localStorage.setItem(storageKey, String(size));
-        } catch {
-            // ignore
-        }
-        setPageSizeState(size);
-    }, []);
+    const changePageSize = useCallback(
+        (size: number) => {
+            try {
+                localStorage.setItem(storageKey, String(size));
+            } catch {
+                // ignore
+            }
+            setPageSizeState(size);
+        },
+        [storageKey],
+    );
 
     const replaceAll = useCallback((next: T[]) => {
+        genRef.current += 1;
+        fetchingRef.current = false;
+        pendingTurnRef.current = null;
+        itemsRef.current = next;
         setItems(next);
         setIsEnd(true);
         setStalled(false);

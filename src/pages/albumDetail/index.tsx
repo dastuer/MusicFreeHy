@@ -11,7 +11,7 @@ import MusicListSkeleton from "@/components/base/MusicListSkeleton";
 import Cover from "@/components/base/Cover";
 import { IconBack, IconSearch } from "@/components/base/Icons";
 import PlayAllBar from "@/components/base/PlayAllBar";
-import ListSearchBar from "@/components/base/ListSearchBar";
+import ListSearchBar, { ListSearchEmpty } from "@/components/base/ListSearchBar";
 import { useListSearch } from "@/hooks/useListSearch";
 import { showToast } from "@/core/uiAtoms";
 
@@ -29,6 +29,7 @@ export default function AlbumDetailPage() {
     const [loading, setLoading] = useState(true);
     const [loadingMore, setLoadingMore] = useState(false);
     const [error, setError] = useState<string | null>(null);
+    const [reloadTick, setReloadTick] = useState(0);
     // 吸顶顶栏：滚过 hero 后变实底并显示专辑名
     const topbarRef = useRef<HTMLDivElement | null>(null);
     const heroRef = useRef<HTMLDivElement | null>(null);
@@ -70,7 +71,7 @@ export default function AlbumDetailPage() {
             cancelled = true;
         };
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [albumItem, plugins, sourceHash]);
+    }, [albumItem, plugins, sourceHash, reloadTick]);
 
     const loadMore = async () => {
         if (!albumItem || loadingMore || isEnd) {
@@ -102,13 +103,22 @@ export default function AlbumDetailPage() {
     const viewList = search.active ? search.filtered : musicList;
 
     if (!albumItem) {
-        return <div className="empty-tip">专辑不存在</div>;
+        return (
+            <div className="page">
+                <div className="sub-header">
+                    <button className="icon-btn" aria-label="返回" onClick={() => goBack()}>
+                        <IconBack size={22} />
+                    </button>
+                    <span className="sub-header-title">专辑</span>
+                </div>
+                <div className="empty-tip">专辑不存在</div>
+            </div>
+        );
     }
 
     return (
         <div
             className="page"
-            style={{ padding: 0 }}
             onScroll={(e) => {
                 const topbar = topbarRef.current;
                 const hero = heroRef.current;
@@ -140,17 +150,19 @@ export default function AlbumDetailPage() {
                     </button>
                 </div>
             </div>
-            {search.open && <ListSearchBar search={search} />}
+            {search.open && <ListSearchBar search={search} hideEmptyTip />}
             <div className="detail-hero" ref={heroRef}>
                 <div
                     className="detail-hero-bg"
-                    style={{
-                        backgroundImage: cssUrl(albumInfo?.artwork),
-                    }}
+                    style={
+                        albumInfo?.artwork
+                            ? { backgroundImage: cssUrl(albumInfo.artwork) }
+                            : undefined
+                    }
                 />
                 <div className="detail-hero-content">
                     <Cover src={albumInfo?.artwork} size={116} radius={12} fallbackSize={44} />
-                    <div style={{ flex: 1, minWidth: 0 }}>
+                    <div className="detail-hero-info">
                         <div className="detail-hero-title">{albumInfo?.title}</div>
                         <div className="detail-hero-meta">
                             {albumInfo?.artist ? `${albumInfo.artist}` : ""}
@@ -178,9 +190,15 @@ export default function AlbumDetailPage() {
             {loading ? (
                 <MusicListSkeleton showIndex={false} />
             ) : error && !musicList.length ? (
-                <div className="error-tip">{error}</div>
+                <div className="error-tip">
+                    <span>{error}</span>
+                    <button className="pill" onClick={() => setReloadTick((t) => t + 1)}>
+                        重新加载
+                    </button>
+                </div>
             ) : (
                 <>
+                    <ListSearchEmpty search={search} />
                     <MusicList
                         musicList={viewList}
                         listId={`album:${albumItem.platform}-${albumItem.id}`}
@@ -193,6 +211,7 @@ export default function AlbumDetailPage() {
                         itemsLength={musicList.length}
                         showEndTip={musicList.length > 6}
                     />
+                    {!musicList.length && <div className="empty-tip">专辑暂时没有歌曲</div>}
                 </>
             )}
         </div>

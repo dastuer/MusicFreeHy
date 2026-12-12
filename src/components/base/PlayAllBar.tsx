@@ -1,9 +1,9 @@
 import { IconCheck, IconMultiSelect, IconPlay } from "./Icons";
 
 /**
- * 「播放全部」栏（网易云风格）：
- *  - 常态：红色圆形播放钮 + 播放全部 (N)，右侧多选入口（可选）；
- *  - 多选态：左侧「全选」，右侧「完成」。
+ * 「播放全部」栏：
+ *  - 常态：左侧独立播放按钮（空列表禁用）+ 右侧多选入口，避免误触；
+ *  - 多选态：左侧「全选」+ 已选数量 + 右侧「完成」。
  */
 export default function PlayAllBar({
     count,
@@ -30,7 +30,7 @@ export default function PlayAllBar({
                 <button
                     className="pa-select-all"
                     onClick={() => {
-                        if (selectedCount >= count) {
+                        if (selectedCount >= count && count > 0) {
                             onDeselectAll?.();
                         } else {
                             onSelectAll?.();
@@ -52,19 +52,23 @@ export default function PlayAllBar({
         );
     }
     return (
-        <div className="detail-playall" onClick={onPlayAll}>
-            <span className="pa-icon">
-                <IconPlay size={14} />
-            </span>
-            <span className="pa-text">播放全部</span>
-            <span className="pa-sub">({count})</span>
+        <div className="detail-playall">
+            <button
+                className="pa-play-trigger"
+                disabled={count <= 0}
+                onClick={onPlayAll}
+            >
+                <span className="pa-icon">
+                    <IconPlay size={14} />
+                </span>
+                <span className="pa-text">播放全部</span>
+                <span className="pa-sub">({count})</span>
+            </button>
             {onEnterSelect && (
                 <button
                     className="pa-select icon-btn"
-                    onClick={(e) => {
-                        e.stopPropagation();
-                        onEnterSelect();
-                    }}
+                    onClick={onEnterSelect}
+                    aria-label="多选"
                     title="多选"
                 >
                     <IconMultiSelect size={20} />

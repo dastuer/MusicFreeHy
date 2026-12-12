@@ -338,9 +338,10 @@ async function defaultScanDirs(): Promise<IScanDir[]> {
             const res = await callNativeMethod("LocalMusic", "getDefaultDirs");
             result.push({ path: res.downloads, label: "系统下载目录" });
         if (target === "documents") {
+            const isRoot = !subfolder || subfolder === ".";
             result.push({
-                path: `${res.documents}/${subfolder}`,
-                label: `应用下载目录（文档 / ${subfolder}）`,
+                path: isRoot ? res.documents : `${res.documents}/${subfolder}`,
+                label: isRoot ? "应用下载目录（文档根目录）" : `应用下载目录（文档 / ${subfolder}）`,
             });
         } else if (target === "external") {
             const extDir = getDownloadExternalDir();
@@ -351,11 +352,12 @@ async function defaultScanDirs(): Promise<IScanDir[]> {
                 });
             }
         } else if (target === "data") {
-                result.push({
-                    path: `${res.filesDir}/${subfolder}`,
-                    label: `应用下载目录（应用私有 / ${subfolder}）`,
-                });
-            }
+            const isRoot = !subfolder || subfolder === ".";
+            result.push({
+                path: isRoot ? res.filesDir : `${res.filesDir}/${subfolder}`,
+                label: isRoot ? "应用下载目录（应用私有）" : `应用下载目录（应用私有 / ${subfolder}）`,
+            });
+        }
         } catch (e: any) {
             console.warn("[localMusic] 获取默认目录失败", e?.message ?? e);
         }
@@ -368,7 +370,7 @@ async function defaultScanDirs(): Promise<IScanDir[]> {
                 (await callNativeMethod("Filesystem", "getUri", { path: ".", directory: "DATA" }))?.uri,
             );
             result.push({ path: docs, label: "文档目录", directory: "DOCUMENTS", rel: "." });
-            if (subfolder && target !== "system") {
+            if (subfolder && subfolder !== "." && target !== "system") {
                 result.push({
                     path: `${docs}/${subfolder}`,
                     label: `文档目录 / ${subfolder}`,
@@ -381,6 +383,8 @@ async function defaultScanDirs(): Promise<IScanDir[]> {
                     directory: "DATA",
                     rel: subfolder,
                 });
+            } else if (target === "data") {
+                result.push({ path: data, label: "应用私有目录", directory: "DATA", rel: "." });
             }
         } catch (e: any) {
             console.warn("[localMusic] 获取默认目录失败", e?.message ?? e);
@@ -647,8 +651,12 @@ async function scanIOS(
                 }
                 seen.add(key);
                 const parsed = parseTitleFromFilename(name);
+                const fullPath =
+                    dir.rel && dir.rel !== "." && childRel.startsWith(`${dir.rel}/`)
+                        ? `${dir.path}/${childRel.slice(dir.rel.length + 1)}`
+                        : `${dir.path}/${childRel}`;
                 items.push({
-                    path: `${dir.path}/${name}`,
+                    path: fullPath,
                     title: parsed.title,
                     artist: parsed.artist,
                     album: "",
@@ -958,10 +966,14 @@ export async function startLocalMatch(
     }
 
     const targets = options.skipMatched
-        ? records.filter((it) => !(it.lyricPath || it.matchedArtwork))
+        ? records.filter((it) => {
+              const needsLyric = options.matchLyric && !it.lyricPath;
+              const needsCover = options.matchCover && !it.matchedArtwork;
+              return needsLyric || needsCover;
+          })
         : [...records];
     if (!targets.length) {
-        showToast("所选歌曲都已有歌词或封面，无需匹配");
+        showToast("所选歌曲均已匹配目标项，无需重复处理");
         return;
     }
     // 等待音源初始化期间可能已恢复了上次的任务
@@ -1115,9 +1127,11 @@ async function runMatchLoop(session: IMatchSession): Promise<void> {
                     prev ? { ...prev, done: prev.done + 1, failed: prev.failed + 1 } : prev,
                 );
             }
-            // 处理完（含失败）才出队：中途被杀时这首下次会重跑
+            // 处理完（含失败）才出队：中途被杀时这首下次会重跑；若用户已点停止则不再回写进度，避免下次启动复活
             remaining.shift();
-            persistMatchProgress(session);
+            if (!runner.stopped) {
+                persistMatchProgress(session);
+            }
         }
     } finally {
         // 收尾先把攒下的匹配结果落盘（防抖窗口内的最后几条）
@@ -1128,8 +1142,8 @@ async function runMatchLoop(session: IMatchSession): Promise<void> {
             matchSession = null;
         }
         store.set(matchTaskAtom, null);
-        // 跑完 / 用户停止才清持久化；异常中断时保留，下次启动续跑
-        if (isCurrent && !runner.stopped && !remaining.length) {
+        // 跑完 / 用户主动停止都清掉持久化；异常中断时保留，下次启动续跑
+        if (isCurrent && (runner.stopped || !remaining.length)) {
             clearSavedMatchTask();
         }
         // 收尾补一次刷新（节流期间落盘的最后几条也要上屏）
@@ -1693,7 +1707,9 @@ export async function removeLocalMusic(
         }
     }
     if (targets.length) {
-        writeLibrary(list.filter((it) => !keys.has(`${it.platform}-${it.id}`)));
+        // 异步删文件期间可能有匹配/扫描回写曲库：重读最新列表后再移除目标键，不覆盖并发变更
+        const latest = readLibrary();
+        writeLibrary(latest.filter((it) => !keys.has(`${it.platform}-${it.id}`)));
     }
     return { removed: targets.length, fileDeleted, fileFailed };
 }

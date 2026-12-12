@@ -5,7 +5,8 @@ import { getPlugins, type SerializedPlugin } from "@/core/ipc";
 import { pickSourcePlugins, useGlobalSource, usePluginsVersion } from "@/core/mediaSource";
 import { tryPluginMethod } from "@/core/pluginUtils";
 import Cover from "@/components/base/Cover";
-import Spinner from "@/components/base/Spinner";
+import AutoLoadMore from "@/components/base/AutoLoadMore";
+import { SheetGridSkeleton, SheetHScrollSkeleton } from "@/components/base/MusicListSkeleton";
 import PullToRefresh from "@/components/base/PullToRefresh";
 import { navigate, switchTab, useCurrentRoute } from "@/core/router";
 import {
@@ -75,7 +76,7 @@ export default function HomePage() {
                 「我的」面板（含自己的顶栏）从右侧以同一水平线进入，两页完整交接 */}
             <div className="home-panes" ref={panesRef}>
                 <div className="home-topbar" ref={topbarRef}>
-                    <button className="icon-btn" onClick={() => openDrawer()}>
+                    <button className="icon-btn" aria-label="打开侧边栏" onClick={() => openDrawer()}>
                         <IconMenu size={22} />
                     </button>
                     <div className="home-tabs">
@@ -94,7 +95,7 @@ export default function HomePage() {
                         {/* 红条指示器：位置由 useTabSwipe 测量并驱动，随滑动逐帧跟随 */}
                         <span ref={indicatorRef} className="home-tab-indicator" />
                     </div>
-                    <button className="icon-btn" onClick={() => navigate("search")}>
+                    <button className="icon-btn" aria-label="搜索" onClick={() => navigate("search")}>
                         <IconSearch size={21} />
                     </button>
                 </div>
@@ -212,7 +213,7 @@ function RecommendTab({
                 )}
             </div>
             {!history.length ? (
-                <div className="empty-tip" style={{ padding: "26px 24px" }}>
+                <div className="empty-tip compact">
                     还没有播放记录
                     <br />
                     去搜索一首歌开始听吧
@@ -253,7 +254,7 @@ function RecommendTab({
     );
 }
 
-/** 推荐 tab 的精选歌单横滑行（取默认标签的第一页，加载失败时静默隐藏） */
+/** 推荐 tab 的精选歌单横滑行（取默认标签的第一页，加载中显示骨架屏防跳动，无可用音源时静默隐藏） */
 function RecommendSheetsRow({
     goTab,
     registerRefresh,
@@ -264,6 +265,7 @@ function RecommendSheetsRow({
     const [plugins, setPlugins] = useState<SerializedPlugin[] | null>(null);
     const sourceHash = useGlobalSource();
     const [sheets, setSheets] = useState<IMusic.IMusicSheetItemBase[]>([]);
+    const [loading, setLoading] = useState(true);
     // 代号守卫：并发/重复触发时只让最新一次的结果生效
     const genRef = useRef(0);
 
@@ -274,12 +276,21 @@ function RecommendSheetsRow({
     }, [pluginsVersion]);
 
     const load = useCallback(async () => {
+        if (!plugins) {
+            return;
+        }
         const gen = ++genRef.current;
         const tagCandidates = pickSourcePlugins(
-            plugins ?? [],
+            plugins,
             "getRecommendSheetTags",
             sourceHash,
         );
+        if (!tagCandidates.length) {
+            setSheets([]);
+            setLoading(false);
+            return;
+        }
+        setLoading(true);
         const tagsRes = await tryPluginMethod<any>(tagCandidates, "getRecommendSheetTags");
         if (gen !== genRef.current) {
             return;
@@ -291,10 +302,11 @@ function RecommendSheetsRow({
               ].filter((t: any) => t && typeof t === "object")
             : [];
         if (!tags.length) {
+            setLoading(false);
             return;
         }
         const sheetCandidates = pickSourcePlugins(
-            plugins ?? [],
+            plugins,
             "getRecommendSheetsByTag",
             sourceHash,
         );
@@ -312,6 +324,7 @@ function RecommendSheetsRow({
                     .slice(0, 12),
             );
         }
+        setLoading(false);
     }, [plugins, sourceHash]);
 
     useEffect(() => {
@@ -324,6 +337,14 @@ function RecommendSheetsRow({
     }, [registerRefresh, load]);
 
     if (!sheets.length) {
+        if (loading) {
+            return (
+                <>
+                    <div className="section-title">精选歌单</div>
+                    <SheetHScrollSkeleton count={4} />
+                </>
+            );
+        }
         return null;
     }
 
@@ -343,10 +364,12 @@ function RecommendSheetsRow({
                         onClick={() => navigate("sheetDetail", { sheetItem: it })}
                     >
                         <Cover src={it.artwork} radius={12} className="sheet-grid-cover">
-                            <span className="card-playcount">
-                                <IconHeadphone size={11} />
-                                {formatPlayCount(it.playCount)}
-                            </span>
+                            {it.playCount ? (
+                                <span className="card-playcount">
+                                    <IconHeadphone size={11} />
+                                    {formatPlayCount(it.playCount)}
+                                </span>
+                            ) : null}
                         </Cover>
                         <div className="card-title">{it.title}</div>
                     </div>
@@ -373,7 +396,6 @@ function SheetsTab() {
     const [loading, setLoading] = useState(true);
     const [loadingMore, setLoadingMore] = useState(false);
     const [error, setError] = useState<string | null>(null);
-    const sentinelRef = useRef<HTMLDivElement | null>(null);
     // 异步流程里读「最新值」用的镜像 ref
     const activeTagRef = useRef<any>(null);
     const hasContentRef = useRef(false);
@@ -407,6 +429,9 @@ function SheetsTab() {
      */
     const loadTags = useCallback(
         async (quiet = false): Promise<boolean> => {
+            if (!plugins) {
+                return false;
+            }
             const gen = ++tagsGenRef.current;
             if (!quiet) {
                 setLoading(true);
@@ -415,7 +440,7 @@ function SheetsTab() {
                 setPage(1);
                 setIsEnd(false);
             }
-            const candidates = pickSourcePlugins(plugins ?? [], "getRecommendSheetTags", sourceHash);
+            const candidates = pickSourcePlugins(plugins, "getRecommendSheetTags", sourceHash);
             const res = await tryPluginMethod<any>(candidates, "getRecommendSheetTags");
             if (gen !== tagsGenRef.current) {
                 return false;
@@ -539,23 +564,13 @@ function SheetsTab() {
     }, [loadTags, fetchSheets]);
 
     // 触底加载更多
-    useEffect(() => {
-        const el = sentinelRef.current;
-        if (!el) {
+    const loadMore = useCallback(() => {
+        if (isEnd || loadingMore || loading || !activeTag) {
             return;
         }
-        const observer = new IntersectionObserver(
-            (entries) => {
-                if (entries.some((e) => e.isIntersecting) && !isEnd && !loadingMore && !loading) {
-                    const next = page + 1;
-                    setPage(next);
-                    fetchSheets(activeTag, next, false);
-                }
-            },
-            { rootMargin: "600px" },
-        );
-        observer.observe(el);
-        return () => observer.disconnect();
+        const next = page + 1;
+        setPage(next);
+        void fetchSheets(activeTag, next, false);
     }, [isEnd, loadingMore, loading, page, activeTag, fetchSheets]);
 
     // 首次挂载 / 音源变化时加载标签（页面缓存后只发生一次，之后靠下拉刷新）
@@ -565,9 +580,7 @@ function SheetsTab() {
 
     return (
         <PullToRefresh className="home-pane" onRefresh={handleRefresh}>
-            <div className="section-title" style={{ paddingBottom: 4 }}>
-                推荐歌单
-            </div>
+            <div className="section-title compact">推荐歌单</div>
             {allTags.length > 0 && (
                 <div className="sheet-tags-bar">
                     <div className="sheet-tags-scroll">
@@ -591,23 +604,32 @@ function SheetsTab() {
                 </div>
             )}
             {error ? (
-                <div className="error-tip">{error}</div>
+                <div className="error-tip">
+                    <span>{error}</span>
+                    <button className="pill" onClick={() => void loadTags()}>
+                        重新加载
+                    </button>
+                </div>
+            ) : loading && !sheets.length ? (
+                <SheetGridSkeleton count={9} />
+            ) : sheets.length ? (
+                <>
+                    <div className="sheet-grid">
+                        {sheets.map((it) => (
+                            <SheetGridCard key={`${it.platform}-${it.id}`} item={it} />
+                        ))}
+                    </div>
+                    <AutoLoadMore
+                        onLoadMore={loadMore}
+                        loadingMore={loadingMore}
+                        hasMore={!isEnd && sheets.length > 0}
+                        itemsLength={sheets.length}
+                        showEndTip={sheets.length > 6}
+                    />
+                </>
             ) : (
-                <div className="sheet-grid">
-                    {sheets.map((it) => (
-                        <SheetGridCard key={`${it.platform}-${it.id}`} item={it} />
-                    ))}
-                </div>
+                <div className="empty-tip">暂无推荐歌单</div>
             )}
-            {loading && (
-                <div className="loading-tip loading-spin">
-                    <Spinner size={20} />
-                    加载中…
-                </div>
-            )}
-            {loadingMore && <div className="loading-tip">加载更多…</div>}
-            {isEnd && sheets.length > 0 && <div className="loading-tip">没有更多了</div>}
-            <div ref={sentinelRef} />
             <SheetTagsPanel
                 open={panelOpen}
                 tagGroups={tagGroups}
@@ -629,10 +651,12 @@ function SheetGridCard({ item }: { item: IMusic.IMusicSheetItemBase }) {
             onClick={() => navigate("sheetDetail", { sheetItem: item })}
         >
             <Cover src={item.artwork} radius={12} className="sheet-grid-cover">
-                <span className="card-playcount">
-                    <IconHeadphone size={11} />
-                    {formatPlayCount(item.playCount)}
-                </span>
+                {item.playCount ? (
+                    <span className="card-playcount">
+                        <IconHeadphone size={11} />
+                        {formatPlayCount(item.playCount)}
+                    </span>
+                ) : null}
             </Cover>
             <div className="card-title">{item.title}</div>
         </div>
@@ -659,10 +683,13 @@ function TopListTab() {
     }, [pluginsVersion]);
 
     const load = useCallback(async () => {
+        if (!plugins) {
+            return;
+        }
         const gen = ++genRef.current;
         setLoading(true);
         setError(null);
-        const candidates = pickSourcePlugins(plugins ?? [], "getTopLists", sourceHash);
+        const candidates = pickSourcePlugins(plugins, "getTopLists", sourceHash);
         const res = await tryPluginMethod<any>(candidates, "getTopLists");
         if (gen !== genRef.current) {
             return;
@@ -705,27 +732,25 @@ function TopListTab() {
 
     return (
         <PullToRefresh className="home-pane" onRefresh={load}>
-            <div className="section-title" style={{ paddingBottom: 4 }}>
-                排行榜
-            </div>
+            <div className="section-title compact">排行榜</div>
             {error ? (
-                <div className="error-tip">{error}</div>
-            ) : loading && !groups.length ? (
-                <div className="loading-tip loading-spin" style={{ paddingTop: 24 }}>
-                    <Spinner size={20} />
-                    加载中…
+                <div className="error-tip">
+                    <span>{error}</span>
+                    <button className="pill" onClick={() => void load()}>
+                        重新加载
+                    </button>
                 </div>
+            ) : loading && !groups.length ? (
+                <>
+                    <div className="section-title sub">精选榜单</div>
+                    <SheetHScrollSkeleton count={4} />
+                    <div className="section-title sub">更多榜单</div>
+                    <SheetHScrollSkeleton count={4} />
+                </>
             ) : (
                 groups.map((g, gi) => (
                     <div key={gi}>
-                        {g.title && (
-                            <div
-                                className="section-title"
-                                style={{ padding: "12px 16px 6px", fontSize: 14.5 }}
-                            >
-                                {g.title}
-                            </div>
-                        )}
+                        {g.title && <div className="section-title sub">{g.title}</div>}
                         <div className="hscroll">
                             {g.data.map((it) => (
                                 <div
@@ -734,10 +759,12 @@ function TopListTab() {
                                     onClick={() => navigate("topListDetail", { topListItem: it })}
                                 >
                                     <Cover src={it.artwork} radius={12} className="sheet-grid-cover">
-                                        <span className="card-playcount">
-                                            <IconHeadphone size={11} />
-                                            {formatPlayCount(it.playCount)}
-                                        </span>
+                                        {it.playCount ? (
+                                            <span className="card-playcount">
+                                                <IconHeadphone size={11} />
+                                                {formatPlayCount(it.playCount)}
+                                            </span>
+                                        ) : null}
                                     </Cover>
                                     <div className="card-title">{it.title}</div>
                                 </div>

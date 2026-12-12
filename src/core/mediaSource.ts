@@ -112,10 +112,14 @@ export function getDefaultPluginHash(): string | null {
 
 /** 设置/取消默认音源；设置后全局音源立即切回默认音源 */
 export function setDefaultPluginHash(hash: string | null) {
-    if (hash) {
-        localStorage.setItem(DEFAULT_PLUGIN_KEY, hash);
-    } else {
-        localStorage.removeItem(DEFAULT_PLUGIN_KEY);
+    try {
+        if (hash) {
+            localStorage.setItem(DEFAULT_PLUGIN_KEY, hash);
+        } else {
+            localStorage.removeItem(DEFAULT_PLUGIN_KEY);
+        }
+    } catch (e) {
+        console.warn("[mediaSource] 写入默认音源失败", e);
     }
     emitDefault();
     setGlobalSource(AUTO_SOURCE);

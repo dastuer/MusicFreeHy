@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useAtomValue, useSetAtom } from "jotai";
 import {
     TrackPlayerSingleton,
+    rateAtom,
     useCurrentMusic,
     useMusicState,
     useProgress,
@@ -14,10 +15,11 @@ import {
     applyQuality,
     qualityRank,
 } from "@/core/trackPlayer";
-import type { IQualitySwitchResult } from "@/core/trackPlayer";
+import type { IQualitySwitchResult, MusicRepeatMode } from "@/core/trackPlayer";
 import {
     nowPlayingOpenAtom,
     queueOpenAtom,
+    audioEffectOpenAtom,
     openMusicActions,
     openSingleSelect,
     openAddToSheet,
@@ -26,6 +28,7 @@ import {
     showToast,
     lyricTranslationAtom,
 } from "@/core/uiAtoms";
+import { setSystemBarDarkOverride } from "@/core/theme";
 import { getAudioEffectSettings } from "@/core/audioEffect";
 import { formatCountdown, useScheduleCloseCountDown } from "@/core/scheduleClose";
 import { isLikedMusic, toggleLike, likesVersionAtom } from "@/core/musicSheet";
@@ -47,6 +50,7 @@ import {
     getDownloadRecord,
     downloadsVersionAtom,
 } from "@/core/musicDownload";
+import Cover from "@/components/base/Cover";
 import Slider from "@/components/base/Slider";
 import Spinner from "@/components/base/Spinner";
 import {
@@ -62,7 +66,6 @@ import {
     IconHeart,
     IconDownload,
     IconMore,
-    IconMusic,
     IconPlayCircle,
     IconListMusic,
     IconDisc,
@@ -73,7 +76,13 @@ import {
 } from "@/components/base/Icons";
 
 const QUALITY_ORDER: IMusic.IQualityKey[] = ["low", "standard", "high", "super"];
-const RATE_OPTIONS = [0.75, 1, 1.25, 1.5];
+const RATE_OPTIONS = [0.75, 1, 1.25, 1.5, 2];
+const REPEAT_ORDER: MusicRepeatMode[] = ["off", "queue", "single"];
+const REPEAT_LABEL: Record<MusicRepeatMode, string> = {
+    off: "顺序播放",
+    queue: "随机播放",
+    single: "单曲循环",
+};
 
 /** 歌词滑动激活判定区左右留白：起手落在边缘内不进入激活态，让位给系统侧滑返回 */
 const LYRIC_EDGE_MARGIN = 32;
@@ -95,39 +104,53 @@ function qualitySwitchToast(res: IQualitySwitchResult, requested: IMusic.IQualit
 export default function NowPlaying() {
     const open = useAtomValue(nowPlayingOpenAtom);
     const setNowPlayingOpen = useSetAtom(nowPlayingOpenAtom);
-    // visible 期间包含退出动画：open 变 false 后先播 np-out（下滑渐隐），
-    // 动画结束回调里才真正卸载，否则退场动画没有播放时机。
+    const currentMusic = useCurrentMusic();
     const [visible, setVisible] = useState(open);
     const [leaving, setLeaving] = useState(false);
     const leaveTimerRef = useRef<number | null>(null);
+    const visibleRef = useRef(visible);
+    visibleRef.current = visible;
 
-    // 系统返回（Android 返回键 / iOS 侧滑）先收起本页，而不是退出应用。
-    // 注册放在常驻的外层组件里：内层是 open 时才挂载的，开发模式 StrictMode
-    // 会对挂载 effect 跑两遍，历史压入/回退就会错位。
+    // 播放队列被清空导致无当前歌曲时自动关闭全屏播放页，避免残留空返回层
+    useEffect(() => {
+        if (open && !currentMusic) {
+            setNowPlayingOpen(false);
+        }
+    }, [open, currentMusic, setNowPlayingOpen]);
+
+    // 浅色主题进入暗底播放页时，同步原生状态栏为浅色图标
+    useEffect(() => {
+        if (!open) {
+            return;
+        }
+        setSystemBarDarkOverride(true);
+        return () => setSystemBarDarkOverride(false);
+    }, [open]);
+
     useBackLayer(open, "nowplaying", () => setNowPlayingOpen(false));
 
+    const clearLeaveTimer = () => {
+        if (leaveTimerRef.current !== null) {
+            window.clearTimeout(leaveTimerRef.current);
+            leaveTimerRef.current = null;
+        }
+    };
+
     useEffect(() => {
+        clearLeaveTimer();
         if (open) {
             setLeaving(false);
             setVisible(true);
-        } else {
+        } else if (visibleRef.current) {
             setLeaving(true);
             // 兜底：页面不可见等场景下 animationend 可能不派发，超时后强制卸载
-            if (leaveTimerRef.current !== null) {
-                clearTimeout(leaveTimerRef.current);
-            }
             leaveTimerRef.current = window.setTimeout(() => {
                 leaveTimerRef.current = null;
                 setVisible(false);
                 setLeaving(false);
-            }, 450);
+            }, 380);
         }
-        return () => {
-            if (leaveTimerRef.current !== null) {
-                clearTimeout(leaveTimerRef.current);
-                leaveTimerRef.current = null;
-            }
-        };
+        return clearLeaveTimer;
     }, [open]);
 
     if (!visible) {
@@ -137,6 +160,7 @@ export default function NowPlaying() {
         <NowPlayingInner
             leaving={leaving}
             onLeaveEnd={() => {
+                clearLeaveTimer();
                 setVisible(false);
                 setLeaving(false);
             }}
@@ -159,52 +183,72 @@ function NowPlayingInner({
     const repeatMode = useRepeatMode();
     const quality = useQuality();
     const playingQuality = usePlayingQuality();
+    const switchingQuality = useQualitySwitching();
     const lyric = useCurrentLyric();
+    const rate = useAtomValue(rateAtom);
     const showTranslation = useAtomValue(lyricTranslationAtom);
     const likesVersion = useAtomValue(likesVersionAtom);
     const isDownloading = useAtomValue(downloadingAtom);
-    // 本地音乐曲库版本号：单曲匹配成功后 bump，驱动这里的按钮状态与封面歌词刷新
+    const downloadsVersion = useAtomValue(downloadsVersionAtom);
     const lmVersion = useAtomValue(localMusicVersionAtom);
-    void lmVersion;
-    const [matchingMeta, setMatchingMeta] = useState(false);
-
-    const [showLyrics, setShowLyrics] = useState(false);
-    const [rate, setRate] = useState(1);
-    const touchStartY = useRef<number | null>(null);
-    const switchingQuality = useQualitySwitching();
+    const fxSheetOpen = useAtomValue(audioEffectOpenAtom);
+    const sleepCountDown = useScheduleCloseCountDown();
 
     void likesVersion;
+    void lmVersion;
+    void fxSheetOpen;
+
+    const [matchingMeta, setMatchingMeta] = useState(false);
+    const [showLyrics, setShowLyrics] = useState(false);
+    const [dragPos, setDragPos] = useState<number | null>(null);
+
+    const rootRef = useRef<HTMLDivElement | null>(null);
+    const headerRef = useRef<HTMLDivElement | null>(null);
+    const lyricBoxRef = useRef<HTMLDivElement | null>(null);
+    const pullDismissedRef = useRef(false);
+    const suppressTapRef = useRef(false);
+
     const liked = currentMusic ? isLikedMusic(currentMusic) : false;
     const playing = musicState === "playing";
     const duration = progress.duration || currentMusic?.duration || 0;
     const position = progress.position || 0;
+    const musicKey = currentMusic ? `${currentMusic.platform}-${currentMusic.id}` : "";
 
+    const downloadedRecord = useMemo(() => {
+        void downloadsVersion;
+        return currentMusic ? getDownloadRecord(currentMusic) : undefined;
+    }, [currentMusic, downloadsVersion]);
+
+    // 加载当前曲目歌词
     useEffect(() => {
         if (currentMusic) {
-            loadCurrentLyric(currentMusic);
+            void loadCurrentLyric(currentMusic);
         }
     }, [currentMusic]);
 
-    // 当前歌词行
+    // 切歌时清空拖动预览
+    useEffect(() => {
+        setDragPos(null);
+    }, [musicKey]);
+
+    // 当前歌词行（封面模式下也算出单句预览，提示用户可点开歌词）
     const activeLyricIndex = useMemo(() => {
-        if (!lyric.length || !showLyrics) {
+        if (!lyric.length) {
             return -1;
         }
+        const t = dragPos ?? position;
         let idx = -1;
         for (let i = 0; i < lyric.length; i += 1) {
-            if (lyric[i].time <= position) {
+            if (lyric[i].time <= t) {
                 idx = i;
             } else {
                 break;
             }
         }
         return idx;
-    }, [lyric, position, showLyrics]);
+    }, [lyric, position, dragPos]);
 
-    const lyricBoxRef = useRef<HTMLDivElement | null>(null);
-
-    // 用户手动滑动歌词期间暂停自动跟随，停止滑动一段时间后恢复，避免和用户抢焦点。
-    // 停止滑动后，会把目标行平滑滚到激活位置（与自动跟随一致），并在该行内嵌展示 时间 + 播放按钮。
+    // 歌词手势寻行状态
     const [isSeekingLyric, setIsSeekingLyric] = useState(false);
     const [seekTargetIndex, setSeekTargetIndex] = useState(-1);
     const [seekScrollTick, setSeekScrollTick] = useState(0);
@@ -212,48 +256,16 @@ function NowPlayingInner({
     const touchActiveRef = useRef(false);
     const settleTimerRef = useRef<number | null>(null);
     const resumeTimerRef = useRef<number | null>(null);
-
-    useEffect(
-        () => () => {
-            if (resumeTimerRef.current !== null) {
-                clearTimeout(resumeTimerRef.current);
-            }
-            if (settleTimerRef.current !== null) {
-                clearTimeout(settleTimerRef.current);
-            }
-        },
-        [],
-    );
-
-    /** 单行歌词高度 */
-    const lyricLineHeight = (box: HTMLDivElement) => {
-        const first = box.querySelector<HTMLElement>("[data-lrc-idx]");
-        return first?.offsetHeight ?? 41;
-    };
-
-    /** 计算当前停在激活位置（中线偏下两行，与自动跟随一致）的那一行 */
-    const calcFocusLineIndex = () => {
-        const box = lyricBoxRef.current;
-        if (!box || !lyric.length) {
-            return -1;
-        }
-        const focusY = box.scrollTop + box.clientHeight / 2 + lyricLineHeight(box) * 2;
-        let idx = 0;
-        box.querySelectorAll<HTMLElement>("[data-lrc-idx]").forEach((el) => {
-            if (el.offsetTop <= focusY) {
-                idx = Number(el.dataset.lrcIdx);
-            }
-        });
-        return idx;
-    };
+    const programmaticScrollUntilRef = useRef(0);
+    const didInitialLyricScrollRef = useRef(false);
 
     const clearSeekTimers = () => {
         if (resumeTimerRef.current !== null) {
-            clearTimeout(resumeTimerRef.current);
+            window.clearTimeout(resumeTimerRef.current);
             resumeTimerRef.current = null;
         }
         if (settleTimerRef.current !== null) {
-            clearTimeout(settleTimerRef.current);
+            window.clearTimeout(settleTimerRef.current);
             settleTimerRef.current = null;
         }
     };
@@ -265,6 +277,50 @@ function NowPlayingInner({
         setSeekTargetIndex(-1);
     };
 
+    useEffect(() => () => clearSeekTimers(), []);
+
+    // 切歌或切离歌词时复位寻行态和首次定位标记
+    useEffect(() => {
+        endSeek();
+        didInitialLyricScrollRef.current = false;
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [musicKey, showLyrics]);
+
+    /** 计算当前停在视口中线处的歌词行索引 */
+    const calcFocusLineIndex = () => {
+        const box = lyricBoxRef.current;
+        if (!box || !lyric.length) {
+            return -1;
+        }
+        const centerY = box.scrollTop + box.clientHeight / 2;
+        let bestIdx = 0;
+        let bestDist = Infinity;
+        box.querySelectorAll<HTMLElement>("[data-lrc-idx]").forEach((el) => {
+            const mid = el.offsetTop + el.offsetHeight / 2;
+            const dist = Math.abs(mid - centerY);
+            if (dist < bestDist) {
+                bestDist = dist;
+                bestIdx = Number(el.dataset.lrcIdx);
+            }
+        });
+        return bestIdx;
+    };
+
+    const scrollLyricTo = (index: number, behavior: ScrollBehavior) => {
+        const box = lyricBoxRef.current;
+        if (!box || index < 0) {
+            return;
+        }
+        const el = box.querySelector<HTMLElement>(`[data-lrc-idx="${index}"]`);
+        if (!el) {
+            return;
+        }
+        const top = Math.max(0, el.offsetTop - box.clientHeight / 2 + el.offsetHeight / 2);
+        programmaticScrollUntilRef.current =
+            performance.now() + (behavior === "smooth" ? 480 : 120);
+        box.scrollTo({ top, behavior });
+    };
+
     const beginSeek = () => {
         clearSeekTimers();
         isSeekingRef.current = true;
@@ -272,10 +328,9 @@ function NowPlayingInner({
         setSeekTargetIndex(calcFocusLineIndex());
     };
 
-    /** 3s 内没有新的滑动就恢复自动跟随 */
     const scheduleResume = () => {
         if (resumeTimerRef.current !== null) {
-            clearTimeout(resumeTimerRef.current);
+            window.clearTimeout(resumeTimerRef.current);
         }
         resumeTimerRef.current = window.setTimeout(() => {
             resumeTimerRef.current = null;
@@ -283,10 +338,9 @@ function NowPlayingInner({
         }, 3000);
     };
 
-    /** 滑动彻底停止（惯性滚动结束）后：把目标行滚到激活位置，再等待恢复自动跟随 */
     const startSettleCountdown = () => {
         if (settleTimerRef.current !== null) {
-            clearTimeout(settleTimerRef.current);
+            window.clearTimeout(settleTimerRef.current);
         }
         settleTimerRef.current = window.setTimeout(() => {
             settleTimerRef.current = null;
@@ -299,13 +353,11 @@ function NowPlayingInner({
                 setSeekScrollTick((t) => t + 1);
             }
             scheduleResume();
-        }, 200);
+        }, 180);
     };
 
     const onLyricTouchStart = (e: React.TouchEvent) => {
         touchActiveRef.current = true;
-        // 起手落在左右边缘留白内（系统侧滑返回的起手区）：不算滑动激活，
-        // 只暂停自动跟随；滚动照常，但不弹激活卡片
         const x = e.touches[0]?.clientX ?? 0;
         if (x < LYRIC_EDGE_MARGIN || x > window.innerWidth - LYRIC_EDGE_MARGIN) {
             return;
@@ -320,9 +372,11 @@ function NowPlayingInner({
         }
     };
 
-    // 侧滑返回等系统手势会接管触摸：以 cancel 收尾（不触发 touchend），这里只复位标记
     const onLyricTouchCancel = () => {
         touchActiveRef.current = false;
+        if (isSeekingRef.current) {
+            endSeek();
+        }
     };
 
     const onLyricWheel = () => {
@@ -332,14 +386,14 @@ function NowPlayingInner({
     };
 
     const onLyricScroll = () => {
-        if (!isSeekingRef.current) {
+        // 忽略程序发起的 scrollTo，避免平滑滚动回调重新触发倒计时循环
+        if (!isSeekingRef.current || performance.now() < programmaticScrollUntilRef.current) {
             return;
         }
         setSeekTargetIndex(calcFocusLineIndex());
         if (touchActiveRef.current) {
-            // 手指还按着，不判定停止
             if (settleTimerRef.current !== null) {
-                clearTimeout(settleTimerRef.current);
+                window.clearTimeout(settleTimerRef.current);
                 settleTimerRef.current = null;
             }
         } else {
@@ -355,58 +409,29 @@ function NowPlayingInner({
         endSeek();
     };
 
-    // 停止滑动后把目标行平滑滚到激活位置（与自动跟随一致；依赖 tick 触发，拖动过程中不打断用户）
+    // 滑动停止后将目标行对齐视口中心
     useEffect(() => {
         if (!seekScrollTick || !isSeekingLyric || seekTargetIndex < 0) {
             return;
         }
-        const box = lyricBoxRef.current;
-        if (!box) {
-            return;
-        }
-        const el = box.querySelector<HTMLElement>(`[data-lrc-idx="${seekTargetIndex}"]`);
-        if (el) {
-            box.scrollTo({
-                top:
-                    el.offsetTop -
-                    box.clientHeight / 2 +
-                    el.clientHeight / 2 -
-                    lyricLineHeight(box) * 2,
-                behavior: "smooth",
-            });
-        }
+        scrollLyricTo(seekTargetIndex, "smooth");
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [seekScrollTick]);
 
-    // 自动跟随：激活行落在中线下方两行；用户滑动期间跳过（含边缘起手、未进入激活态的滑动）
+    // 自动跟随歌词：首次打开瞬间定位，后续逐行平滑跟随
     useEffect(() => {
-        const box = lyricBoxRef.current;
-        if (isSeekingLyric || activeLyricIndex < 0 || !box) {
+        if (!showLyrics || isSeekingLyric || activeLyricIndex < 0 || touchActiveRef.current) {
             return;
         }
-        if (touchActiveRef.current) {
-            // 手指还按在歌词上，不抢焦点；松手后由下一次进度更新接管
-            return;
-        }
-        const el = box.querySelector<HTMLElement>(`[data-lrc-idx="${activeLyricIndex}"]`);
-        if (el) {
-            box.scrollTo({
-                top:
-                    el.offsetTop -
-                    box.clientHeight / 2 +
-                    el.clientHeight / 2 -
-                    lyricLineHeight(box) * 2,
-                behavior: "smooth",
-            });
-        }
-    }, [activeLyricIndex, isSeekingLyric]);
+        const behavior: ScrollBehavior = didInitialLyricScrollRef.current ? "smooth" : "auto";
+        didInitialLyricScrollRef.current = true;
+        scrollLyricTo(activeLyricIndex, behavior);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [activeLyricIndex, isSeekingLyric, showLyrics, lyric.length]);
 
-    /* 本地音乐的歌词 / 封面就绪状态：曲库记录里存了路径也要看文件是否还在
-       （Android 封面落 cacheDir，系统清缓存会清掉文件）。这里只在原生环境命中，
-       记录缺失或不是本地曲目时两者都是 false，入口自然不显示。 */
+    // 本地音乐词图就绪检测
     const localRecord =
         currentMusic?.platform === "local" ? findLocalRecord(currentMusic) : undefined;
-    // null = 还在查文件（先不显示入口，避免已有词图的歌闪一下按钮）
     const [metaReady, setMetaReady] = useState<{ lyric: boolean; cover: boolean } | null>(null);
     useEffect(() => {
         let alive = true;
@@ -427,12 +452,177 @@ function NowPlayingInner({
         };
     }, [localRecord, lmVersion]);
 
+    // 全屏跟手下拉收起手势（顶栏、封面区以及歌词顶部均可下拉）
+    useEffect(() => {
+        const root = rootRef.current;
+        if (!root) {
+            return;
+        }
+        let active = false;
+        let settled = true;
+        let startX = 0;
+        let startY = 0;
+        let dy = 0;
+        let lastY = 0;
+        let lastT = 0;
+        let velocity = 0;
+        let bounceTimer: number | null = null;
+        let closeTimer: number | null = null;
+        let tapTimer: number | null = null;
+
+        const clearPullTimers = () => {
+            if (bounceTimer !== null) {
+                window.clearTimeout(bounceTimer);
+                bounceTimer = null;
+            }
+            if (closeTimer !== null) {
+                window.clearTimeout(closeTimer);
+                closeTimer = null;
+            }
+            if (tapTimer !== null) {
+                window.clearTimeout(tapTimer);
+                tapTimer = null;
+            }
+        };
+
+        const canStartPull = (target: EventTarget | null) => {
+            const el = target as HTMLElement | null;
+            if (!el) {
+                return false;
+            }
+            if (el.closest(".slider") || el.closest(".np-controls") || el.closest(".np-func-row")) {
+                return false;
+            }
+            if (headerRef.current?.contains(el)) {
+                return true;
+            }
+            if (showLyrics && lyricBoxRef.current?.contains(el)) {
+                return lyricBoxRef.current.scrollTop <= 1;
+            }
+            return true;
+        };
+
+        const onTouchStart = (e: TouchEvent) => {
+            if (leaving || pullDismissedRef.current || e.touches.length !== 1) {
+                return;
+            }
+            if (!canStartPull(e.target)) {
+                settled = true;
+                return;
+            }
+            if (bounceTimer !== null) {
+                window.clearTimeout(bounceTimer);
+                bounceTimer = null;
+            }
+            const t = e.touches[0];
+            active = false;
+            settled = false;
+            startX = t.clientX;
+            startY = t.clientY;
+            dy = 0;
+            lastY = t.clientY;
+            lastT = performance.now();
+            velocity = 0;
+        };
+
+        const onTouchMove = (e: TouchEvent) => {
+            if (settled || e.touches.length !== 1) {
+                return;
+            }
+            const t = e.touches[0];
+            const dx = t.clientX - startX;
+            const curDy = t.clientY - startY;
+            if (!active) {
+                if (Math.abs(dx) > 10 && Math.abs(dx) >= Math.abs(curDy)) {
+                    settled = true;
+                    return;
+                }
+                if (curDy < -8) {
+                    settled = true;
+                    return;
+                }
+                if (curDy > 10 && curDy > Math.abs(dx) * 1.15) {
+                    active = true;
+                    root.style.animation = "none";
+                    root.style.transition = "none";
+                } else {
+                    return;
+                }
+            }
+            e.preventDefault();
+            dy = Math.max(0, curDy);
+            const now = performance.now();
+            const dt = now - lastT;
+            if (dt > 0) {
+                velocity = (t.clientY - lastY) / dt;
+            }
+            lastY = t.clientY;
+            lastT = now;
+            const h = root.clientHeight || window.innerHeight || 1;
+            root.style.transform = `translateY(${dy}px)`;
+            root.style.opacity = String(Math.max(0.35, 1 - dy / (h * 1.15)));
+        };
+
+        const finishPull = (cancelled: boolean) => {
+            settled = true;
+            if (!active) {
+                return;
+            }
+            active = false;
+            suppressTapRef.current = true;
+            if (tapTimer !== null) {
+                window.clearTimeout(tapTimer);
+            }
+            tapTimer = window.setTimeout(() => {
+                suppressTapRef.current = false;
+                tapTimer = null;
+            }, 320);
+
+            const h = root.clientHeight || window.innerHeight || 1;
+            if (!cancelled && (dy > Math.min(130, h * 0.2) || velocity > 0.48)) {
+                pullDismissedRef.current = true;
+                root.style.transition = "transform 0.22s ease-in, opacity 0.22s ease-in";
+                root.style.transform = "translateY(100%)";
+                root.style.opacity = "0";
+                closeTimer = window.setTimeout(() => {
+                    closeTimer = null;
+                    setNowPlayingOpen(false);
+                    onLeaveEnd();
+                }, 220);
+            } else {
+                root.style.transition =
+                    "transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.24s ease-out";
+                root.style.transform = "translateY(0)";
+                root.style.opacity = "1";
+                bounceTimer = window.setTimeout(() => {
+                    bounceTimer = null;
+                    root.style.transition = "";
+                    root.style.transform = "";
+                    root.style.opacity = "";
+                }, 250);
+            }
+        };
+
+        const onTouchEnd = () => finishPull(false);
+        const onTouchCancel = () => finishPull(true);
+
+        root.addEventListener("touchstart", onTouchStart, { passive: true });
+        root.addEventListener("touchmove", onTouchMove, { passive: false });
+        root.addEventListener("touchend", onTouchEnd);
+        root.addEventListener("touchcancel", onTouchCancel);
+        return () => {
+            clearPullTimers();
+            root.removeEventListener("touchstart", onTouchStart);
+            root.removeEventListener("touchmove", onTouchMove);
+            root.removeEventListener("touchend", onTouchEnd);
+            root.removeEventListener("touchcancel", onTouchCancel);
+        };
+    }, [showLyrics, leaving, setNowPlayingOpen, onLeaveEnd]);
+
     if (!currentMusic) {
         return null;
     }
 
-    /* 本地音乐「获取封面歌词」（参考网易云）：歌词或封面没就绪时给一键匹配入口，
-       匹配成功后播放器条目被更新，这里经曲库版本号与 currentMusic 自动刷新 */
     const canFetchMeta = !!localRecord && !!metaReady && (!metaReady.lyric || !metaReady.cover);
 
     const fetchMetaForCurrent = async () => {
@@ -461,21 +651,10 @@ function NowPlayingInner({
     };
 
     const close = () => {
+        endSeek();
         setNowPlayingOpen(false);
-        setShowLyrics(false);
     };
 
-    const onStageTouchStart = (e: React.TouchEvent) => {
-        touchStartY.current = e.touches[0].clientY;
-    };
-    const onStageTouchEnd = (e: React.TouchEvent) => {
-        if (touchStartY.current !== null && e.changedTouches[0].clientY - touchStartY.current > 90) {
-            close();
-        }
-        touchStartY.current = null;
-    };
-
-    /** 当前歌曲支持的音质档（插件没报 qualities 时给全档） */
     const qualityOptions = () => {
         const supported = QUALITY_ORDER.filter((q) => currentMusic.qualities?.[q]);
         return (supported.length ? supported : QUALITY_ORDER).map((q) => ({
@@ -485,16 +664,7 @@ function NowPlayingInner({
         }));
     };
 
-    // 下载记录版本号：换歌 / 记录变化后重算各音质档的已下载标注
-    const downloadsVersion = useAtomValue(downloadsVersionAtom);
-    const downloadedRecord = useMemo(() => {
-        void downloadsVersion;
-        return currentMusic ? getDownloadRecord(currentMusic) : undefined;
-    }, [currentMusic, downloadsVersion]);
-
     const openQualitySheet = () => {
-        // 勾与徽标一致，都跟实际播放档走：本曲降级后（插件没有请求档 / 失败降档重试）
-        // 请求档（quality）还在，实际播的是 playingQuality，勾要是还打在请求档上就和徽标对不上了
         const effectiveQuality = playingQuality ?? quality;
         openSingleSelect({
             title: "播放音质",
@@ -520,7 +690,6 @@ function NowPlayingInner({
             title: "下载音质",
             options: qualityOptions().map((opt) => {
                 const q = opt.value as IMusic.IQualityKey;
-                // 已下载标注：同档或更低 → 重复下载会被跳过；更高 → 覆盖升级
                 const existing = downloadedRecord?.quality;
                 if (existing) {
                     const rank = qualityRank(q) - qualityRank(existing);
@@ -547,14 +716,14 @@ function NowPlayingInner({
             value: String(rate),
             onSelect: (v) => {
                 const next = Number(v);
-                setRate(next);
-                TrackPlayerSingleton.setRate(next);
+                void TrackPlayerSingleton.setRate(next);
+                showToast(`已切换为 ${next}x 倍速`);
             },
         });
     };
 
-    // 定时关闭剩余时间：更多菜单里实时展示，不用回侧边栏查
-    const sleepCountDown = useScheduleCloseCountDown();
+    const fxSettings = getAudioEffectSettings();
+    const hasActiveMoreBadge = fxSettings.enabled || sleepCountDown !== null || rate !== 1;
 
     const openMoreSheet = () => {
         openMusicActions({
@@ -563,7 +732,10 @@ function NowPlayingInner({
                 {
                     label: "下一首播放",
                     icon: IconPlayCircle,
-                    onClick: () => TrackPlayerSingleton.addNext(currentMusic),
+                    onClick: () => {
+                        TrackPlayerSingleton.addNext(currentMusic);
+                        showToast("已添加到下一首播放");
+                    },
                 },
                 {
                     label: "收藏到歌单",
@@ -575,7 +747,8 @@ function NowPlayingInner({
                           {
                               label: "查看专辑",
                               icon: IconDisc,
-                              onClick: () =>
+                              onClick: () => {
+                                  close();
                                   navigate("albumDetail", {
                                       albumItem: {
                                           id: currentMusic.albumId,
@@ -584,7 +757,8 @@ function NowPlayingInner({
                                           artwork: currentMusic.artwork,
                                           artist: currentMusic.artist,
                                       },
-                                  }),
+                                  });
+                              },
                           },
                       ]
                     : []),
@@ -593,7 +767,8 @@ function NowPlayingInner({
                           {
                               label: "查看歌手",
                               icon: IconMic,
-                              onClick: () =>
+                              onClick: () => {
+                                  close();
                                   navigate("artistDetail", {
                                       artistItem: {
                                           id: currentMusic.artistId,
@@ -601,12 +776,13 @@ function NowPlayingInner({
                                           name: currentMusic.artist,
                                           avatar: currentMusic.artwork,
                                       },
-                                  }),
+                                  });
+                              },
                           },
                       ]
                     : []),
                 {
-                    label: "倍速播放",
+                    label: rate !== 1 ? `倍速播放 · ${rate}x` : "倍速播放",
                     icon: IconSpeed,
                     onClick: openRateSheet,
                 },
@@ -619,12 +795,7 @@ function NowPlayingInner({
                     onClick: openSleepTimer,
                 },
                 {
-                    // 音效：开着时行内直接标当前预设，一眼可确认生效状态
-                    label: `音效 · ${
-                        getAudioEffectSettings().enabled
-                            ? getAudioEffectSettings().preset
-                            : "关"
-                    }`,
+                    label: `音效 · ${fxSettings.enabled ? fxSettings.preset : "关"}`,
                     icon: IconSoundEffect,
                     onClick: openAudioEffectSheet,
                 },
@@ -632,118 +803,185 @@ function NowPlayingInner({
         });
     };
 
-    const repeatIcon =
-        repeatMode === "queue" ? IconShuffle : repeatMode === "single" ? IconRepeatSingle : IconRepeatOff;
+    const handleToggleRepeat = () => {
+        const nextMode = REPEAT_ORDER[(REPEAT_ORDER.indexOf(repeatMode) + 1) % REPEAT_ORDER.length];
+        TrackPlayerSingleton.toggleRepeatMode();
+        showToast(REPEAT_LABEL[nextMode], 1400);
+    };
+
+    const RepeatIcon =
+        repeatMode === "queue"
+            ? IconShuffle
+            : repeatMode === "single"
+              ? IconRepeatSingle
+              : IconRepeatOff;
+
+    const coverLyricHint =
+        activeLyricIndex >= 0
+            ? lyric[activeLyricIndex]?.lrc
+            : lyric.length > 0
+              ? lyric[0]?.lrc
+              : "";
+
+    const shownPosition = dragPos ?? position;
 
     return (
         <div
+            ref={rootRef}
             className={`np-root${leaving ? " np-out" : ""}`}
             onAnimationEnd={(e) => {
-                // animationend 会从子元素冒泡（如旋转中的 Spinner），只认根节点自己的 np-out
                 if (leaving && e.target === e.currentTarget && e.animationName === "np-out") {
                     onLeaveEnd();
                 }
             }}
         >
-            <div
-                className="np-bg"
-                style={{ backgroundImage: cssUrl(currentMusic.artwork) }}
-            />
+            <div className="np-bg-wrap">
+                <div
+                    className="np-bg"
+                    style={
+                        currentMusic.artwork
+                            ? { backgroundImage: cssUrl(currentMusic.artwork) }
+                            : undefined
+                    }
+                />
+            </div>
             <div className="np-content">
-                <div className="np-header">
-                    <button className="icon-btn" onClick={close}>
+                <div className="np-pull-bar" />
+                <div className="np-header" ref={headerRef}>
+                    <button className="icon-btn" aria-label="收起播放页" onClick={close}>
                         <IconChevronDown size={24} />
                     </button>
                     <div className="np-header-center">
                         <div className="np-header-title">{currentMusic.title}</div>
                         <div className="np-header-artist">{currentMusic.artist}</div>
                     </div>
-                    <span style={{ width: 44 }} />
+                    <button
+                        className="np-mode-pill"
+                        aria-label={showLyrics ? "切换封面视图" : "切换歌词视图"}
+                        onClick={() => {
+                            endSeek();
+                            setShowLyrics((v) => !v);
+                        }}
+                    >
+                        {showLyrics ? "封面" : "歌词"}
+                    </button>
                 </div>
 
-                {showLyrics ? (
-                    <div
-                        className="np-lyrics"
-                        ref={lyricBoxRef}
-                        onTouchStart={onLyricTouchStart}
-                        onTouchEnd={onLyricTouchEnd}
-                        onTouchCancel={onLyricTouchCancel}
-                        onWheel={onLyricWheel}
-                        onScroll={onLyricScroll}
-                        onClick={() => setShowLyrics(false)}
-                    >
-                        {lyric.length
-                            ? lyric.map((line, idx) => {
-                                  if (isSeekingLyric && idx === seekTargetIndex) {
-                                      return (
-                                          <div
-                                              key={idx}
-                                              data-lrc-idx={idx}
-                                              className="np-lyric-line np-lyric-seekline"
-                                              onClick={(e) => e.stopPropagation()}
-                                          >
-                                              <span className="np-lyric-seek-time">
-                                                  {formatSeconds(line.time)}
-                                              </span>
-                                              <div className="np-lyric-seek-text">
-                                                  {line.lrc}
-                                                  {showTranslation && line.translation && (
-                                                      <div className="np-lyric-trans">
-                                                          {line.translation}
-                                                      </div>
-                                                  )}
-                                              </div>
-                                              <button
-                                                  className="np-lyric-seek-play"
-                                                  onClick={playSeekTarget}
-                                              >
-                                                  <IconPlay size={20} />
-                                              </button>
-                                          </div>
-                                      );
-                                  }
-                                  return (
-                                      <div
-                                          key={idx}
-                                          data-lrc-idx={idx}
-                                          className={`np-lyric-line ${
-                                              idx ===
-                                              (isSeekingLyric ? seekTargetIndex : activeLyricIndex)
-                                                  ? "active"
-                                                  : ""
-                                          }`}
-                                      >
-                                          {line.lrc}
-                                          {showTranslation && line.translation && (
-                                              <div className="np-lyric-trans">
-                                                  {line.translation}
-                                              </div>
-                                          )}
-                                      </div>
-                                  );
-                              })
-                            : (
-                                  <div className="np-lyric-empty">暂无歌词</div>
-                              )}
-                    </div>
-                ) : (
-                    <div
-                        className="np-stage"
-                        onTouchStart={onStageTouchStart}
-                        onTouchEnd={onStageTouchEnd}
-                        onClick={() => setShowLyrics(true)}
-                    >
-                        <div className="np-cover">
-                            {currentMusic.artwork ? (
-                                <img src={currentMusic.artwork} alt="" />
-                            ) : (
-                                <div className="np-cover-fallback">
-                                    <IconMusic size={64} />
-                                </div>
-                            )}
+                <div className="np-stage-container">
+                    {showLyrics ? (
+                        lyric.length ? (
+                            <div
+                                className="np-lyrics"
+                                ref={lyricBoxRef}
+                                onTouchStart={onLyricTouchStart}
+                                onTouchEnd={onLyricTouchEnd}
+                                onTouchCancel={onLyricTouchCancel}
+                                onWheel={onLyricWheel}
+                                onScroll={onLyricScroll}
+                                onClick={() => {
+                                    if (suppressTapRef.current) {
+                                        return;
+                                    }
+                                    endSeek();
+                                    setShowLyrics(false);
+                                }}
+                            >
+                                {lyric.map((line, idx) => {
+                                    if (isSeekingLyric && idx === seekTargetIndex) {
+                                        return (
+                                            <div
+                                                key={`${line.time}-${idx}`}
+                                                data-lrc-idx={idx}
+                                                className="np-lyric-line np-lyric-seekline"
+                                                onClick={(e) => e.stopPropagation()}
+                                            >
+                                                <span className="np-lyric-seek-time">
+                                                    {formatSeconds(line.time)}
+                                                </span>
+                                                <div className="np-lyric-seek-text">
+                                                    {line.lrc}
+                                                    {showTranslation && line.translation && (
+                                                        <div className="np-lyric-trans">
+                                                            {line.translation}
+                                                        </div>
+                                                    )}
+                                                </div>
+                                                <button
+                                                    className="np-lyric-seek-play"
+                                                    aria-label="跳转到此句歌词"
+                                                    onClick={playSeekTarget}
+                                                >
+                                                    <IconPlay size={18} />
+                                                </button>
+                                            </div>
+                                        );
+                                    }
+                                    const isActive =
+                                        idx ===
+                                        (isSeekingLyric ? seekTargetIndex : activeLyricIndex);
+                                    return (
+                                        <div
+                                            key={`${line.time}-${idx}`}
+                                            data-lrc-idx={idx}
+                                            className={`np-lyric-line${isActive ? " active" : ""}`}
+                                            onClick={(e) => {
+                                                if (suppressTapRef.current) {
+                                                    return;
+                                                }
+                                                if (!isActive) {
+                                                    e.stopPropagation();
+                                                    TrackPlayerSingleton.seekTo(line.time);
+                                                    endSeek();
+                                                }
+                                            }}
+                                        >
+                                            {line.lrc}
+                                            {showTranslation && line.translation && (
+                                                <div className="np-lyric-trans">
+                                                    {line.translation}
+                                                </div>
+                                            )}
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                        ) : (
+                            <div
+                                className="np-lyric-empty-wrap"
+                                onClick={() => {
+                                    if (!suppressTapRef.current) {
+                                        setShowLyrics(false);
+                                    }
+                                }}
+                            >
+                                <span>暂无歌词</span>
+                                <span className="np-lyric-empty-sub">轻点任意处返回封面</span>
+                            </div>
+                        )
+                    ) : (
+                        <div
+                            className="np-stage"
+                            onClick={() => {
+                                if (!suppressTapRef.current) {
+                                    setShowLyrics(true);
+                                }
+                            }}
+                        >
+                            <div className={`np-cover${playing ? "" : " paused"}`}>
+                                <Cover
+                                    src={currentMusic.artwork}
+                                    size="100%"
+                                    radius={20}
+                                    fallbackSize={68}
+                                    eager
+                                />
+                            </div>
+                            <div className="np-cover-lyric-hint">
+                                {coverLyricHint || "轻点封面查看歌词"}
+                            </div>
                         </div>
-                    </div>
-                )}
+                    )}
+                </div>
 
                 {canFetchMeta && (
                     <div className="np-fetch-row">
@@ -757,15 +995,14 @@ function NowPlayingInner({
                                     <Spinner size={12} strokeWidth={2.2} />
                                     正在获取…
                                 </>
+                            ) : !metaReady || (metaReady.lyric && metaReady.cover) ? (
+                                "获取封面歌词"
+                            ) : metaReady.lyric ? (
+                                "获取封面"
+                            ) : metaReady.cover ? (
+                                "获取歌词"
                             ) : (
-                                // 按缺什么给文案：只缺一样时不必两样都说
-                                !metaReady || (metaReady.lyric && metaReady.cover)
-                                    ? "获取封面歌词"
-                                    : metaReady.lyric
-                                      ? "获取封面"
-                                      : metaReady.cover
-                                        ? "获取歌词"
-                                        : "获取封面歌词"
+                                "获取封面歌词"
                             )}
                         </button>
                     </div>
@@ -773,7 +1010,8 @@ function NowPlayingInner({
 
                 <div className="np-func-row">
                     <button
-                        className={`np-func ${switchingQuality ? "switching" : ""}`}
+                        className={`np-func${switchingQuality ? " switching" : ""}`}
+                        aria-label="切换音质"
                         onClick={openQualitySheet}
                     >
                         <span className="np-func-quality">
@@ -781,56 +1019,82 @@ function NowPlayingInner({
                         </span>
                     </button>
                     <button
-                        className={`np-func ${liked ? "active" : ""}`}
+                        className={`np-func${liked ? " active" : ""}`}
                         style={liked ? { color: "var(--primary-color)" } : undefined}
+                        aria-label={liked ? "取消喜欢" : "喜欢"}
                         onClick={() => toggleLike(currentMusic)}
                     >
-                        <IconHeart size={24} filled={liked} />
+                        <IconHeart size={23} filled={liked} />
                     </button>
-                    <button className="np-func" onClick={openDownloadSheet}>
-                        {isDownloading ? <Spinner size={24} /> : <IconDownload size={24} />}
+                    <button
+                        className="np-func"
+                        aria-label="下载歌曲"
+                        onClick={openDownloadSheet}
+                    >
+                        {isDownloading ? <Spinner size={22} /> : <IconDownload size={23} />}
                     </button>
-                    <button className="np-func" onClick={openMoreSheet}>
-                        <IconMore size={24} />
+                    <button
+                        className="np-func"
+                        aria-label="更多操作"
+                        onClick={openMoreSheet}
+                    >
+                        <IconMore size={23} />
+                        {hasActiveMoreBadge && <span className="np-func-dot" />}
                     </button>
                 </div>
 
                 <div className="np-progress">
-                    <span>{formatSeconds(position)}</span>
+                    <span className="np-progress-time">{formatSeconds(shownPosition)}</span>
                     <Slider
                         value={position}
-                        max={duration || 1}
+                        max={duration}
+                        disabled={duration <= 0}
+                        onChange={setDragPos}
                         onCommit={(v) => TrackPlayerSingleton.seekTo(v)}
                     />
-                    <span>{formatSeconds(duration)}</span>
+                    <span className="np-progress-time">{formatSeconds(duration)}</span>
                 </div>
 
                 <div className="np-controls">
                     <button
                         className="np-ctrl"
-                        onClick={() => TrackPlayerSingleton.toggleRepeatMode()}
+                        aria-label={`播放模式：${REPEAT_LABEL[repeatMode]}`}
+                        onClick={handleToggleRepeat}
                     >
-                        {repeatIcon({ size: 22 })}
+                        <RepeatIcon size={22} />
                     </button>
-                    <button className="np-ctrl" onClick={() => TrackPlayerSingleton.skipToPrevious()}>
-                        <IconPrev size={30} />
+                    <button
+                        className="np-ctrl"
+                        aria-label="上一首"
+                        onClick={() => TrackPlayerSingleton.skipToPrevious()}
+                    >
+                        <IconPrev size={28} />
                     </button>
                     <button
                         className="np-ctrl np-play"
+                        aria-label={playing ? "暂停" : "播放"}
                         onClick={() => TrackPlayerSingleton.togglePlay()}
                     >
                         {musicState === "loading" ? (
-                            <Spinner size={30} strokeWidth={2.6} />
+                            <Spinner size={28} strokeWidth={2.6} />
                         ) : playing ? (
-                            <IconPause size={30} />
+                            <IconPause size={28} />
                         ) : (
-                            <IconPlay size={30} />
+                            <IconPlay size={28} />
                         )}
                     </button>
-                    <button className="np-ctrl" onClick={() => TrackPlayerSingleton.skipToNext()}>
-                        <IconNext size={30} />
+                    <button
+                        className="np-ctrl"
+                        aria-label="下一首"
+                        onClick={() => TrackPlayerSingleton.skipToNext()}
+                    >
+                        <IconNext size={28} />
                     </button>
-                    <button className="np-ctrl" onClick={() => setQueueOpen(true)}>
+                    <button
+                        className="np-ctrl"
+                        aria-label="播放队列"
+                        onClick={() => setQueueOpen(true)}
+                    >
                         <IconQueue size={22} />
                     </button>
                 </div>

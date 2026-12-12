@@ -411,21 +411,41 @@ export function requestAudioCacheStore(
     pendingKeys.add(key);
     protectedKey = key;
     activeAbort?.abort();
+    const abort = new AbortController();
+    activeAbort = abort;
     const request: IStoreRequest = { key, musicItem, quality: q, source };
     storeChain = storeChain
-        .then(() => doStore(request))
+        .then(() => doStore(request, abort))
         .catch((e) => console.warn("[audioCache] 缓存任务异常", e));
 }
 
-async function doStore(request: IStoreRequest) {
-    const { key, musicItem, quality, source } = request;
-    // 开播静默窗：等窗口过了再下（等待期间来了新请求会按序接上，不丢任务）。
-    // 分段等待以便长等待中窗口被重置（切歌重新开播）时续等。
+async function waitQuietWindow(signal: AbortSignal): Promise<boolean> {
     while (inStartupQuietWindow()) {
-        await new Promise((r) => setTimeout(r, 2000));
+        if (signal.aborted) {
+            return false;
+        }
+        await new Promise<void>((resolve) => {
+            const onAbort = () => {
+                clearTimeout(tid);
+                resolve();
+            };
+            const tid = setTimeout(() => {
+                signal.removeEventListener("abort", onAbort);
+                resolve();
+            }, 2000);
+            signal.addEventListener("abort", onAbort, { once: true });
+        });
     }
-    const abort = new AbortController();
-    activeAbort = abort;
+    return !signal.aborted;
+}
+
+async function doStore(request: IStoreRequest, abort: AbortController) {
+    const { key, musicItem, quality, source } = request;
+    // 开播静默窗：等窗口过了再下；等待期间若来了新请求或清空缓存立即中止
+    if (!(await waitQuietWindow(abort.signal))) {
+        pendingKeys.delete(key);
+        return;
+    }
     try {
         const headers: Record<string, string> = { ...(source?.headers ?? {}) };
         if (
@@ -437,20 +457,26 @@ async function doStore(request: IStoreRequest) {
         // Android 优先走原生直落磁盘（HTTP 拉流 + 写盘整体在原生线程，字节不过
         // JS 桥）——后台播放时 WebView 里不再有 base64 编码/GC/桥往返的 CPU
         // 风暴，这是「后台开其他应用卡顿」的主治。失败再回退 blob 过桥路径。
-        const direct = nativePlatform() === "android" && androidCacheDirCached
-            ? await directAndroidCacheStore(key, musicItem, source!.url!, headers, abort.signal)
-            : null;
+        if (nativePlatform() === "android" && !androidCacheDirCached) {
+            await androidCacheDir().catch(() => "");
+        }
+        const direct =
+            nativePlatform() === "android" && androidCacheDirCached
+                ? await directAndroidCacheStore(key, musicItem, source!.url!, headers, abort.signal)
+                : null;
         if (direct) {
             if (abort.signal.aborted) {
+                callNativeMethod("Storage", "deleteFile", { path: direct.path }).catch(() => {});
                 return;
             }
-            // 试听片段不入缓存（与 blob 路径同规则）
+            // 试听片段不入缓存（与 blob 路径同规则），同步清理已落盘的残余文件
             if (looksLikeTrialFragment(direct.size, musicItem.duration)) {
                 console.warn(
                     `[audioCache] 「${musicItem.title}」解析到试听片段（${formatAudioCacheSize(
                         direct.size,
                     )}/${musicItem.duration}s），跳过缓存`,
                 );
+                callNativeMethod("Storage", "deleteFile", { path: direct.path }).catch(() => {});
                 return;
             }
             const index = readIndex();
@@ -535,6 +561,9 @@ async function directAndroidCacheStore(
         } catch {
             // 探测失败用兜底扩展名
         }
+    }
+    if (signal.aborted) {
+        return null;
     }
     const path = `${androidCacheDirCached}/${safeKey(key)}.${ext}`;
     const onAbort = () => {
@@ -682,9 +711,11 @@ async function attemptChunked(
         let chunk: ArrayBuffer;
         try {
             const resp = await fetch(target, {
-                ...(withHeaders && Object.keys(headers).length ? { headers } : undefined),
                 signal,
-                headers: { Range: `bytes=${pos}-${end}` },
+                headers: {
+                    ...(withHeaders && Object.keys(headers).length ? headers : {}),
+                    Range: `bytes=${pos}-${end}`,
+                },
             });
             if (!resp.ok && resp.status !== 206) {
                 return null;
@@ -768,15 +799,23 @@ export async function enforceAudioCacheLimit(): Promise<void> {
     const ordered = Object.entries(index)
         .filter(([key]) => key !== protectedKey)
         .sort(([, a], [, b]) => a.lastUsed - b.lastUsed);
+    const removedKeys: string[] = [];
     for (const [key, entry] of ordered) {
         if (total <= limitBytes) {
             break;
         }
         await removeEntryFile(key, entry);
-        delete index[key];
+        removedKeys.push(key);
         total -= entry.size || 0;
     }
-    writeIndex(index);
+    if (removedKeys.length) {
+        // 异步删文件期间可能有新缓存写入：重读最新索引后再摘除已淘汰键，避免覆盖新条目
+        const latest = readIndex();
+        for (const key of removedKeys) {
+            delete latest[key];
+        }
+        writeIndex(latest);
+    }
 }
 
 /** 一键清空：删除全部缓存文件并重置索引，返回释放的字节数 */
@@ -797,11 +836,20 @@ export async function clearAudioCache(): Promise<{ removed: number; sizeFreed: n
             // ignore
         }
     }
-    try {
-        localStorage.removeItem(INDEX_KEY);
-    } catch {
-        // ignore
+    // 仅摘除本次实际删除的条目：若清理途中又有新歌完成缓存则保留
+    const latest = readIndex();
+    for (const [key] of entries) {
+        delete latest[key];
     }
-    writeIndex({});
+    if (Object.keys(latest).length === 0) {
+        try {
+            localStorage.removeItem(INDEX_KEY);
+        } catch {
+            // ignore
+        }
+        writeIndex({});
+    } else {
+        writeIndex(latest);
+    }
     return { removed: entries.length, sizeFreed };
 }

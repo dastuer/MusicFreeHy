@@ -17,7 +17,6 @@ import {
 import MusicList from "@/components/base/MusicList";
 import AutoLoadMore from "@/components/base/AutoLoadMore";
 import MusicListSkeleton from "@/components/base/MusicListSkeleton";
-import Spinner from "@/components/base/Spinner";
 import Cover from "@/components/base/Cover";
 import { IconBack, IconClose, IconSearch } from "@/components/base/Icons";
 import { formatPlayCount } from "@/core/utils";
@@ -104,11 +103,14 @@ export default function SearchPage() {
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
+    const searchGenRef = useRef(0);
+
     const doSearch = useCallback(
         async (kw: string, searchType: SearchType, pageNum: number, replace: boolean) => {
             if (!kw || !plugins) {
                 return;
             }
+            const gen = ++searchGenRef.current;
             replace ? setLoading(true) : setLoadingMore(true);
             setError(null);
             const candidates = pickSourcePlugins(plugins, "search", sourceHash);
@@ -116,6 +118,9 @@ export default function SearchPage() {
             for (const plugin of candidates) {
                 try {
                     const res = await pluginCall<any>(plugin.hash, "search", kw, pageNum, searchType);
+                    if (gen !== searchGenRef.current) {
+                        return;
+                    }
                     const data = (res?.data ?? []) as any[];
                     if (searchType === "music") {
                         setMusicList((prev) => (replace ? data : dedupe(prev, data)));
@@ -132,6 +137,9 @@ export default function SearchPage() {
                 } catch {
                     continue;
                 }
+            }
+            if (gen !== searchGenRef.current) {
+                return;
             }
             if (!got && replace) {
                 if (searchType === "music") {
@@ -189,7 +197,7 @@ export default function SearchPage() {
     return (
         <div className="page">
             <div className="search-bar">
-                <button className="icon-btn" onClick={() => goBack()}>
+                <button className="icon-btn" aria-label="返回" onClick={() => goBack()}>
                     <IconBack size={22} />
                 </button>
                 <div className="search-input-wrap">
@@ -208,15 +216,16 @@ export default function SearchPage() {
                         enterKeyHint="search"
                     />
                     {input && (
-                        <button className="icon-btn" onClick={() => setInput("")}>
-                            <IconClose size={14} />
+                        <button
+                            className="ls-clear"
+                            aria-label="清空输入"
+                            onClick={() => setInput("")}
+                        >
+                            <IconClose size={12} />
                         </button>
                     )}
                 </div>
-                <button
-                    style={{ color: "var(--text-secondary)", fontSize: 14 }}
-                    onClick={() => submit(input)}
-                >
+                <button className="search-submit-btn" onClick={() => submit(input)}>
                     搜索
                 </button>
             </div>
@@ -260,7 +269,7 @@ export default function SearchPage() {
                 <>
                     {history.length > 0 && (
                         <>
-                            <div className="section-title" style={{ padding: "8px 16px 10px" }}>
+                            <div className="section-title compact">
                                 搜索历史
                                 <span
                                     className="section-more"
@@ -274,8 +283,8 @@ export default function SearchPage() {
                                     <span key={kw} className="chip" onClick={() => submit(kw)}>
                                         {kw}
                                         <button
-                                            className="icon-btn"
-                                            style={{ padding: 0, marginLeft: 4 }}
+                                            className="chip-remove"
+                                            aria-label={`删除搜索历史 ${kw}`}
                                             onClick={(e) => {
                                                 e.stopPropagation();
                                                 setHistory(removeSearchHistory(kw));
@@ -288,7 +297,7 @@ export default function SearchPage() {
                             </div>
                         </>
                     )}
-                    <div className="empty-tip" style={{ paddingTop: 80 }}>
+                    <div className="empty-tip">
                         输入关键词开始搜索
                         <br />
                         支持安装的音源插件直接搜歌
@@ -298,25 +307,29 @@ export default function SearchPage() {
                 <>
                     <div className="search-tabs">
                         {TYPE_TABS.map((t) => (
-                            <span
+                            <button
                                 key={t.key}
+                                type="button"
                                 className={`search-tab ${type === t.key ? "active" : ""}`}
                                 onClick={() => setType(t.key)}
                             >
                                 {t.label}
-                            </span>
+                            </button>
                         ))}
                     </div>
-                    {error && <div className="error-tip">{error}</div>}
+                    {error && (
+                        <div className="error-tip">
+                            <span>{error}</span>
+                            <button
+                                className="pill"
+                                onClick={() => void doSearch(keyword, type, 1, true)}
+                            >
+                                重试
+                            </button>
+                        </div>
+                    )}
                     {loading ? (
-                        type === "music" ? (
-                            <MusicListSkeleton showIndex />
-                        ) : (
-                            <div className="loading-tip loading-spin" style={{ paddingTop: 40 }}>
-                                <Spinner size={20} />
-                                搜索中…
-                            </div>
-                        )
+                        <MusicListSkeleton showIndex={type === "music"} />
                     ) : (
                         <>
                             {type === "music" && (

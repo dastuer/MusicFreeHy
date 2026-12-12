@@ -142,7 +142,15 @@ export function useTabSwipe({
 
     // 确认页 / 可见性变化：带动画滑到位、红条与高亮同步收尾
     useLayoutEffect(() => {
-        if (!enabled || gestureRef.current.active) {
+        if (!enabled) {
+            // 页面隐藏时若恰好处于拖动中，复位手势标志避免下次回来永久卡死
+            const g = gestureRef.current;
+            g.active = false;
+            g.settled = true;
+            g.touchId = -1;
+            return;
+        }
+        if (gestureRef.current.active) {
             return;
         }
         placeTrack(0, true);
@@ -176,6 +184,24 @@ export function useTabSwipe({
         const maxP = last + (onCrossSwipeRef.current ? 1 : 0);
         let mousePressed = false;
         let lastTouchAt = 0;
+        let commitTimer: number | null = null;
+        let topbarResetTimer: number | null = null;
+        let suppressTimer: number | null = null;
+
+        const clearTimers = () => {
+            if (commitTimer !== null) {
+                window.clearTimeout(commitTimer);
+                commitTimer = null;
+            }
+            if (topbarResetTimer !== null) {
+                window.clearTimeout(topbarResetTimer);
+                topbarResetTimer = null;
+            }
+            if (suppressTimer !== null) {
+                window.clearTimeout(suppressTimer);
+                suppressTimer = null;
+            }
+        };
 
         /** 触点是否位于该方向仍有滚动余地的内部横向滚动区（如 .hscroll） */
         const innerScrollerTakes = (target: EventTarget | null, dx: number): boolean => {
@@ -210,6 +236,10 @@ export function useTabSwipe({
         };
 
         const begin = (x: number, y: number) => {
+            if (topbarResetTimer !== null) {
+                window.clearTimeout(topbarResetTimer);
+                topbarResetTimer = null;
+            }
             g.active = false;
             g.settled = false;
             g.startX = x;
@@ -292,7 +322,11 @@ export function useTabSwipe({
             // 鼠标拖动松手后吃掉随之而来的 click，避免误触卡片；触摸端浏览器已抑制
             g.suppressClick = byMouse;
             if (byMouse) {
-                window.setTimeout(() => {
+                if (suppressTimer !== null) {
+                    window.clearTimeout(suppressTimer);
+                }
+                suppressTimer = window.setTimeout(() => {
+                    suppressTimer = null;
                     g.suppressClick = false;
                 }, 350);
             }
@@ -309,17 +343,20 @@ export function useTabSwipe({
             // 面板与路由层「我的」页内容一致，切换瞬间无缝；不达标原地回弹
             if (g.startIndex === last && g.rawDx < 0) {
                 if (velocity < -FLICK_VELOCITY || moved >= SNAP_RATIO) {
+                    clearTimers();
                     track.style.transition = "transform 0.16s ease-out";
                     track.style.transform = `translateX(${-(last + 1) * 100}%)`;
                     topbar.style.transition = "transform 0.16s ease-out";
                     topbar.style.transform = `translateX(${-g.paneW}px)`;
-                    window.setTimeout(() => {
+                    commitTimer = window.setTimeout(() => {
+                        commitTimer = null;
                         onCrossSwipeRef.current?.();
                         // 页面已隐藏，轨道与顶栏瞬时归位供下次进入
                         placeTrack(0, false);
                         placeTopbar(null, false);
                     }, 190);
                 } else {
+                    clearTimers();
                     placeTrack(0, true);
                     // 顶栏没有样式表过渡，回弹时显式写上与轨道一致的曲线
                     topbar.style.transition = "transform 0.28s cubic-bezier(0.22, 0.61, 0.36, 1)";
@@ -327,7 +364,8 @@ export function useTabSwipe({
                     placeIndicator(g.startIndex, true);
                     paintTabs(g.startIndex);
                     // 回弹动画结束后清掉内联位移，普通子页拖动顶栏不再参与
-                    window.setTimeout(() => {
+                    topbarResetTimer = window.setTimeout(() => {
+                        topbarResetTimer = null;
                         topbar.style.transition = "none";
                         topbar.style.transform = "";
                     }, 320);
@@ -411,12 +449,14 @@ export function useTabSwipe({
             // 系统打断：按未达标处理，原地回弹
             if (g.active) {
                 g.active = false;
+                clearTimers();
                 placeTrack(0, true);
                 topbar.style.transition = "transform 0.28s cubic-bezier(0.22, 0.61, 0.36, 1)";
                 topbar.style.transform = "translateX(0)";
                 placeIndicator(g.startIndex, true);
                 paintTabs(g.startIndex);
-                window.setTimeout(() => {
+                topbarResetTimer = window.setTimeout(() => {
+                    topbarResetTimer = null;
                     topbar.style.transition = "none";
                     topbar.style.transform = "";
                 }, 320);
@@ -476,6 +516,7 @@ export function useTabSwipe({
         area.addEventListener("mouseleave", onMouseEnd, capture);
         area.addEventListener("click", onClickCapture, true);
         return () => {
+            clearTimers();
             area.removeEventListener("touchstart", onTouchStart);
             area.removeEventListener("touchmove", onTouchMove, capture);
             area.removeEventListener("touchend", onTouchEnd, capture);

@@ -226,6 +226,17 @@ export class NativeAudioElement {
         });
     }
 
+    /** 装载新曲前预置起播位置：随后赋 src 时随 loadTrack 的 startMs 下发 */
+    prepareStartPosition(seconds: number) {
+        this._pendingSeekMs =
+            Number.isFinite(seconds) && seconds > 0 ? Math.round(seconds * 1000) : null;
+    }
+
+    /** 原生播放器当前是否已有活动曲目（即使直链由原生懒解析、currentSrc 尚未回填） */
+    get hasActiveTrack(): boolean {
+        return !!(this._src || this._mediaId);
+    }
+
     get paused(): boolean {
         return this._pausedOptimistic ?? this.lastReport.paused;
     }

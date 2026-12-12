@@ -113,26 +113,32 @@ export async function nativeHttpRequest(options: {
 }
 
 /**
- * 原生环境的系统栏样式（暗色底、浅色图标）。
- * Android 15+ 强制 edge-to-edge，系统栏透明、由页面背景直接透出
- * （颜色与图标由 capacitor.config.ts 的 SystemBars 配置负责，不需要运行时调用）；
- * 这里只剩 iOS 需要显式设置状态栏样式。
- * 旧实现里的 StatusBar.setBackgroundColor / NavigationBar.setBackgroundColor
- * 在 Android 15+ 已失效（前者还会抛错），已移除。
+ * 同步原生系统栏（状态栏/导航栏）图标明暗，避免浅色模式下白底白字或暗色模式下黑底黑字。
+ * Capacitor 约定：DARK = 深色背景配浅色图标，LIGHT = 浅色背景配深色图标。
  */
-export async function setupNativeStatusBar() {
+export async function syncNativeSystemBars(theme: "dark" | "light") {
     if (!isNative()) {
         return;
     }
+    const style = theme === "dark" ? "DARK" : "LIGHT";
     try {
         const Cap = (window as any).Capacitor;
-        const StatusBar = Cap.Plugins?.StatusBar;
-        if (StatusBar && Cap.getPlatform?.() === "ios") {
-            await StatusBar.setStyle({ style: "DARK" });
+        const SystemBars = Cap?.Plugins?.SystemBars;
+        if (SystemBars?.setStyle) {
+            await SystemBars.setStyle({ style });
+            return;
+        }
+        const StatusBar = Cap?.Plugins?.StatusBar;
+        if (StatusBar?.setStyle) {
+            await StatusBar.setStyle({ style });
         }
     } catch (e) {
-        console.warn("[native] 状态栏样式设置失败", e);
+        console.warn("[native] 状态栏样式同步失败", e);
     }
+}
+
+export async function setupNativeStatusBar(theme: "dark" | "light" = "dark") {
+    await syncNativeSystemBars(theme);
 }
 
 /**
